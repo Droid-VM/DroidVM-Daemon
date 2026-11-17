@@ -38,12 +38,13 @@ void validate_disk_start(const Json::Value& vm, const Json::Value& vms, const Js
         const auto& value = member(slot, "path");
         if (value.isNull() || (value.isString() && value.asString().empty())) continue;
         if (!value.isString() || !paths.contains(value.asString()))
-            throw std::invalid_argument("VM disk path is not registered with a valid backing chain");
+            throw std::invalid_argument("VM disk path is not registered with a valid backing chain: " +
+                (value.isString() ? value.asString() : std::string("<invalid>")));
         const auto& path = value.asString();
         const auto holders = references.holders.find(path);
         if ((references.bases.contains(path) || (holders != references.holders.end() && holders->second > 1))
                 && !boolean(slot, "readonly"))
-            throw std::invalid_argument("Shared and backing disks must be read-only before starting");
+            throw std::invalid_argument("Shared and backing disks must be read-only before starting: " + path);
     }
 }
 std::string disk_path(const Json::Value& row) {

@@ -134,6 +134,9 @@ public:
     // Kept across guest reboots, restored after final stop or failed admission.
     bool start(std::optional<std::string> boot_entry = {}, const Json::Value& overrides = Json::Value(), bool clear_logs = false,
                std::optional<Observation> expected = {});
+    // Why the latest start() returned false at validation (unregistered or shared
+    // writable disk, refused disk lease, private-config rule); empty otherwise.
+    std::string start_refusal() const { std::lock_guard lock(state_mutex_); return start_refusal_; }
     bool stop(std::optional<Observation> expected = {});
     bool reboot(std::optional<Observation> expected = {});
     bool suspend(std::optional<Observation> expected = {});
@@ -198,6 +201,7 @@ private:
     std::shared_ptr<config::DiskFileLeases::Lease> disk_lease_; // state_mutex_; retained across reboot
     RuntimeContext::DiskImages disk_images_; // state_mutex_; refreshed on every worker start
     std::optional<Json::Value> session_base_; // state_mutex_; never persisted
+    std::string start_refusal_; // state_mutex_; why the latest start() failed validation
     State state_ = State::stopped;
     RuntimeVersion version_; // state_mutex_; no independent lifecycle owner
     bool control_uncertain_ = false; // state_mutex_; only stop is safe until resolved

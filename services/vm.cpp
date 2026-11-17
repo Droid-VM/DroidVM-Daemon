@@ -269,8 +269,14 @@ bool VmService::start_configured(const CallContext& caller, const std::string& i
     // Never hold inventory across lifecycle/network callbacks. If a writer won
     // after the comparison, its stopped lease retires target and start refuses.
     // If start wins, the writer cannot acquire the stopped lease and must fail.
-    try { return target->start(std::move(boot_entry), overrides, clear_logs_before_start(clear_logs), std::move(observed)); }
-    catch (const std::invalid_argument& error) { throw ServiceError(ErrorCode::invalid_argument, error.what()); }
+    try {
+        if (target->start(std::move(boot_entry), overrides, clear_logs_before_start(clear_logs), std::move(observed))) return true;
+    } catch (const std::invalid_argument& error) { throw ServiceError(ErrorCode::invalid_argument, error.what()); }
+    // A refused validation has a cause the user can act on (register the disk, start it
+    // read-only); the caller's generic "not admitted; reload" would send them in circles.
+    if (auto reason = target->start_refusal(); !reason.empty())
+        throw ServiceError(ErrorCode::invalid_argument, "Cannot start VM: " + reason);
+    return false;
 }
 std::string VmService::create(const CallContext& caller, Json::Value value) {
     access(caller);

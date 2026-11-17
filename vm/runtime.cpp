@@ -454,6 +454,7 @@ bool VmRuntime::start(std::optional<std::string> boot_entry, const Json::Value& 
     if (retired_) return false;
     {
         std::lock_guard state(state_mutex_);
+        start_refusal_.clear();
         version_.require(expected);
         if (state_ != State::stopped || worker_) return false;
         std::optional<Json::Value> session;
@@ -529,6 +530,8 @@ bool VmRuntime::start_locked(bool relaunch, bool clear_logs) {
     } catch (const std::exception& error) {
         context_.warn("Cannot start VM: " + std::string(error.what()));
         if (auto* output = log("stdio")) output->append(std::string("start validation failed: ") + error.what() + "\n");
+        // Private (rescue) runs keep diagnostics to their owner; nothing reads this for them.
+        if (!context_.private_console) { std::lock_guard state(state_mutex_); start_refusal_ = error.what(); }
         release_disks();
         return false;
     }
