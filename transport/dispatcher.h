@@ -20,6 +20,8 @@
 #include "usb/service.h"
 #include "pkg/service.h"
 #include "pkg/disk_operation.h"
+#include <atomic>
+#include <chrono>
 
 namespace droidvm {
 struct ClientSession {
@@ -41,13 +43,16 @@ public:
         if (networks_) vm_uploads_ = std::make_unique<ConfigUploads>(nullptr, networks_);
     }
     LegacyEvents* legacy_events() const { return events_; }
-    bool has_maintenance() const { return runtime_ != nullptr || host_ipv4_ != nullptr || (vms_ && !vms_swept_) || bool(web_maintenance_); }
+    bool has_maintenance() const {
+        return runtime_ != nullptr || host_ipv4_ != nullptr || (vms_ && !vms_swept_) || bool(web_maintenance_) || configuration_ != nullptr;
+    }
     void maintenance() {
         if (runtime_) runtime_->schedule_reconcile(tasks_);
         if (host_ipv4_) host_ipv4_->schedule(tasks_);
         if (web_maintenance_) web_maintenance_();
         // Server.run: VMs come up behind the socket, after the network auto-up.
         if (vms_ && !vms_swept_ && (!runtime_ || runtime_->autostart_settled())) { vms_swept_ = true; vms_->auto_up_async(); }
+        if (configuration_) schedule_configuration_recovery();
     }
     // NativeDisplayBinder.attach, where the platform Binder services exist.
     void set_display_attach(std::function<void(const std::string& nonce, const Json::Value& profile)> attach) { display_attach_ = std::move(attach); }
@@ -145,6 +150,11 @@ private:
     pkg::DiskOperationService* disk_operations_ = nullptr;
     std::unique_ptr<VmConfigUploads> vm_uploads_;
     bool vms_swept_ = false;
+    // Transport-thread state of the automatic configuration redo retry.
+    std::shared_ptr<std::atomic<bool>> recovery_running_ = std::make_shared<std::atomic<bool>>(false);
+    std::chrono::steady_clock::time_point recovery_due_{};
+    std::chrono::seconds recovery_delay_{0};
+    void schedule_configuration_recovery();
     Json::Value execute_vm(const CallContext& caller, const std::string& command, const Json::Value& request);
     Json::Value execute_keyboard(const CallContext& caller, const std::string& command, const Json::Value& request);
 };

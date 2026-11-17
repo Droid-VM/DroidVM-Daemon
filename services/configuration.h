@@ -49,6 +49,9 @@ public:
         const std::function<void()>& publish);
     // Available even while the gate rejects new configuration observations.
     bool recovery_required() const;
+    // Only the common gate's failed state: a decided transaction still needs
+    // redo (recover) before any configuration admission can succeed again.
+    bool transaction_recovery_pending() const { return gate_->recovery_required(); }
     // Internal registry transaction: no image create/rebase/unlink is authorized.
     // File-operation callers must add header/file leases before exposing an API.
     VmDiskResult replace_vm_disks(const CallContext& caller, const std::string& vm_revision,

@@ -865,6 +865,36 @@ Json::Value RequestDispatcher::execute_keyboard(const CallContext& caller, const
         return result;
     } catch (...) { result["message"] = "internal error"; return result; }
 }
+void RequestDispatcher::schedule_configuration_recovery() {
+    // A decided joint transaction whose participant write failed keeps every
+    // configuration admission closed until its redo succeeds. Not every client
+    // offers configuration_recover, so retry the same idempotent redo here,
+    // with backoff, on a worker: the transport never waits for the exclusive
+    // gate or disk IO. An explicit configuration_recover still works anytime.
+    if (!configuration_->transaction_recovery_pending()) { recovery_delay_ = std::chrono::seconds(0); return; }
+    if (recovery_running_->load()) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (recovery_delay_.count() == 0) {
+        // First observation: leave the failure visible for one interval.
+        recovery_delay_ = std::chrono::seconds(10);
+        recovery_due_ = now + recovery_delay_;
+        return;
+    }
+    if (now < recovery_due_) return;
+    recovery_running_->store(true);
+    try {
+        tasks_.post({"configuration-recovery", true, true, true}, [service = configuration_, running = recovery_running_](bool discarded) {
+            // Skip when an explicit configuration_recover already reopened it.
+            if (!discarded && service->transaction_recovery_pending()) {
+                try { service->recover({"configuration-recovery", true, true, true}); }
+                catch (...) {} // The gate stays closed; the next interval retries.
+            }
+            running->store(false);
+        });
+    } catch (...) { recovery_running_->store(false); throw; }
+    recovery_delay_ = std::min(recovery_delay_ * 2, std::chrono::seconds(300));
+    recovery_due_ = now + recovery_delay_;
+}
 Json::Value RequestDispatcher::execute(ClientSession& session, const std::string& command, const Json::Value& request) {
     if (disk_defaults_ && disk_defaults_command(command)) return execute_background(context(session), command, request);
     if (usb_acm_ && usb_acm_command(command)) return execute_background(context(session), command, request);
