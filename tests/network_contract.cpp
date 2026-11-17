@@ -160,6 +160,14 @@ void network_import_failure_and_busy() {
         operations[1] = import_edit(original, edited);
         error(ErrorCode::conflict, [&] { service.merge_if_matches(admin, operations); });
         check(!service.exists(admin, created["id"].asString()), "busy later target does not create earlier network");
+        // A backup restore restates every existing network: an unchanged row of
+        // a running network is admitted without a write or a new revision.
+        auto raw = original; raw.removeMember("l3");
+        Json::Value unchanged(Json::arrayValue); unchanged.append(import_edit(original, raw));
+        const auto revision = service.snapshot(admin).revision;
+        const auto restated = service.merge_if_matches(admin, unchanged);
+        check(restated.size() == 1 && restated[0] == id && service.get(admin, id) == original
+            && service.snapshot(admin).revision == revision, "unchanged running network does not block an import");
     }
     fail = "before_install";
     error(ErrorCode::io_error, [&] { service.merge_if_matches(admin, operations); });

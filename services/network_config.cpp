@@ -76,6 +76,14 @@ void preserve(const Json::Value& old, Json::Value& next, const Shape& shape) {
         }
     }
 }
+// True when an imported replacement only restates the stored row, up to the
+// validator's normalization (stored schema-2 rows are not normalized on load).
+bool restates(const Json::Value& stored, const Json::Value& replacement) {
+    if (stored == replacement) return true;
+    auto normalized = stored;
+    try { config::validate_network(normalized); } catch (const std::invalid_argument&) { return false; }
+    return normalized == replacement;
+}
 }
 std::shared_ptr<NetworkConfigService::State> NetworkConfigService::decode(Json::Value document, bool recovered) {
     if (!document.isObject() || !document["networks"].isArray())
@@ -242,10 +250,17 @@ Json::Value NetworkConfigService::merge_if_matches(const CallContext& caller, co
         } else {
             if (found == previous->ids.end() || previous->document["networks"][found->second] != *edit.expected)
                 throw ServiceError(ErrorCode::conflict, "Network configuration changed; reload before importing");
-            require_stopped(edit.id);
             preserve(rows[found->second], edit.value, network_shape());
-            rows[found->second] = std::move(edit.value);
-            changed_indices.push_back(found->second);
+            // Restoring a backup restates every existing network. An unchanged
+            // row stays as stored, so a running network does not block it.
+            if (!restates(rows[found->second], edit.value)) {
+                try { require_stopped(edit.id); }
+                catch (const ServiceError& error) {
+                    throw ServiceError(error.code(), std::string(error.what()) + ": " + config::string(rows[found->second], "name"));
+                }
+                rows[found->second] = std::move(edit.value);
+                changed_indices.push_back(found->second);
+            }
         }
         changed.append(edit.id);
     }
@@ -255,7 +270,10 @@ Json::Value NetworkConfigService::merge_if_matches(const CallContext& caller, co
         for (Json::ArrayIndex other = 0; other < rows.size(); ++other)
             if (other != index && config::string(rows[index], "name") == config::string(rows[other], "name"))
                 throw ServiceError(ErrorCode::conflict, "Imported network name is already reserved");
-    install(decode(std::move(document), false));
+    // A batch of unchanged rows keeps the durable revision (no rewrite, no
+    // invalidation of open edit sessions) unless durability must be confirmed.
+    if (document != previous->document || previous->durability_uncertain || previous->recovered)
+        install(decode(std::move(document), false));
     return changed;
 }
 void NetworkConfigService::require_stopped(const std::string& id) const {
