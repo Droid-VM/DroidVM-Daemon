@@ -159,8 +159,14 @@ VmConfigService::Snapshot VmConfigService::replace(const CallContext& caller,
     const auto previous = state();
     if (previous->revision != expected_revision)
         throw ServiceError(ErrorCode::conflict, "VM configuration changed; reload before saving");
-    if (next->document == previous->document && previous->persisted && !previous->recovered && !previous->durability_uncertain)
-        return previous;
+    if (next->document == previous->document && previous->persisted && !previous->recovered) {
+        if (!previous->durability_uncertain) return previous;
+        // Only durability is unconfirmed (a reopened file, or an installed but
+        // unsynced save): sync the same document again under the SAME revision.
+        // The token tracks content, so open edit sessions holding it stay valid
+        // when a configured start confirms durability.
+        next->revision = previous->revision;
+    }
     if (validate_change_) validate_change_(previous->document, next->document);
     auto update = prepare_ ? prepare_(next->document) : nullptr;
     try { file_.save(next->document); }

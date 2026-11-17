@@ -34,6 +34,8 @@ public:
     // fields in that document. No implicit merge, stale overwrite or retry.
     // An installed-but-unsynced commit changes the view/revision and throws
     // COMMIT_UNCERTAIN; clients must re-read before deciding what to do next.
+    // Replacing an uncertain (reopened or unsynced) view with the identical
+    // document only confirms durability and keeps its revision.
     Snapshot replace(const CallContext& caller, const std::string& expected_revision, Json::Value document);
     // Atomic small edits against one observed revision, preserving root extensions
     // and untouched entries. Each operation is create/replace with config, or

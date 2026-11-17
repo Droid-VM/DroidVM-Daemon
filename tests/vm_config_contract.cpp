@@ -215,6 +215,12 @@ void migration_roundtrip_and_revision() {
     check(initial->document["future_root"] == original["future_root"], "root extension retained");
     check(disk.load()->value == original, "loading migration never rewrites file");
     check(initial->persisted && initial->durability_uncertain, "reopened durability needs confirmation");
+    // A configured start confirms durability by replacing the identical view;
+    // that must not invalidate edit sessions which observed the same revision.
+    const auto durable = service.replace(admin, initial->revision, initial->document);
+    check(durable->revision == initial->revision && durable->document == initial->document && durable->persisted
+        && !durable->durability_uncertain && disk.load()->value == initial->document, "durability confirmation keeps the revision");
+    check(service.replace(admin, durable->revision, durable->document) == durable, "confirmed view is a durable no-op");
     auto edited = initial->document;
     edited["vms"][0]["memory_mb"] = 512.0;
     auto saved = service.replace(admin, initial->revision, edited);
@@ -300,7 +306,8 @@ void failure_visibility_and_retry() {
     error(ErrorCode::conflict, [&] { service.replace(admin, installed->revision, edit); });
     fail_stage.clear();
     auto confirmed = service.replace(admin, uncertain->revision, uncertain->document);
-    check(!confirmed->durability_uncertain && confirmed->revision != uncertain->revision, "unchanged retry confirms durability");
+    check(!confirmed->durability_uncertain && confirmed->revision == uncertain->revision && confirmed->document == uncertain->document,
+        "unchanged retry confirms durability without invalidating the observed revision");
     VmConfigService reopened(temp.directory.get(), getuid());
     check(reopened.snapshot(admin)->document == confirmed->document, "restart agrees with committed state");
 }
