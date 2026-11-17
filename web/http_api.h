@@ -16,6 +16,10 @@ struct HttpRequest {
     std::string body;
     bool binary = false; // WebSocket frame only; HTTP handlers never set this.
     bool trusted_lan = false; // Transport-only: enabled policy and directly connected LAN peer.
+    // Transport-only, never derived from headers: who is connected (the kernel
+    // peer address; for a process on this device also the UID owning its socket).
+    // Browser sessions are bound to it, see SessionStore.
+    std::string client{};
 };
 struct HttpStreamBody {
     uint64_t length = 0;
@@ -172,6 +176,9 @@ private:
     void check_origin(const HttpRequest& request, bool required) const;
     static std::optional<std::string_view> header(const HttpRequest& request, std::string_view name);
     static std::string cookie(const HttpRequest& request, std::string_view name = "droidvm-session");
+    // The request's session cookie, accepted only from the client the session belongs to.
+    SessionView authenticate(const HttpRequest& request, std::optional<std::string_view> csrf = std::nullopt,
+                             bool touch = true) const;
     static Json::Value parse_pairing(const HttpRequest& request);
     static Json::Value parse_object(const HttpRequest& request);
     Json::Value view_json(const SessionView& view) const;

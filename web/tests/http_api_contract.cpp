@@ -364,8 +364,44 @@ int main() {
             require(field(login, "Cache-Control") == "no-store");
             const auto secret = cookie.substr(16, 64);
             require(login.body.find(secret) == std::string::npos);
-            const auto read = f.api.handle(f.authorized(login, "GET"));
+            auto restore = f.authorized(login, "GET"); restore.headers.emplace_back("X-DroidVM-Session", "1");
+            const auto read = f.api.handle(restore);
             require(read.status == 200 && parse(read.body)["csrfToken"] == parse(login.body)["csrfToken"]);
+        });
+        test("session cookie is bound to its client and restoring it needs same-origin evidence", [] {
+            Fixture f;
+            auto pair = f.request("POST"); pair.client = "192.168.1.30";
+            pair.headers.emplace_back("Content-Type", "application/json");
+            pair.body = "{\"pairingToken\":\"" + f.sessions.issue_pairing(local).token + "\"}";
+            const auto login = f.api.handle(pair); require(login.status == 201);
+            const auto csrf = parse(login.body)["csrfToken"].asString();
+            auto read = f.authorized(login, "GET", "/api/v1/vms"); read.client = "192.168.1.30";
+            require(f.api.handle(read).status == 200 && f.reads == 1);
+            // The same cookie from another LAN host, another app on 127.0.0.1, or a guest port.
+            for (const auto* other : {"192.168.1.31", "127.0.0.1/uid=10200", "127.0.0.1", ""}) {
+                read.client = other;
+                require(f.api.handle(read).status == 401);
+                auto restore = f.authorized(login, "GET"); restore.client = other;
+                restore.headers.emplace_back("X-DroidVM-Session", "1");
+                const auto denied = f.api.handle(restore);
+                require(denied.status == 401 && denied.body.find(csrf) == std::string::npos);
+                auto stream = f.authorized(login, "GET", "/api/v1/events"); stream.client = other;
+                bool rejected = false;
+                try { f.api.authorize_stream(stream); }
+                catch (const ServiceError& error) { rejected = error.code() == ErrorCode::unauthenticated; }
+                require(rejected);
+            }
+            require(f.reads == 1);
+            auto restore = f.authorized(login, "GET"); restore.client = "192.168.1.30";
+            const auto bare = f.api.handle(restore); // No same-origin intent: never the CSRF token.
+            require(bare.status == 403 && bare.body.find(csrf) == std::string::npos);
+            restore.headers.emplace_back("X-DroidVM-Session", "1");
+            restore.headers.emplace_back("Sec-Fetch-Site", "same-site");
+            const auto sibling = f.api.handle(restore); // Another port of this host is same-site.
+            require(sibling.status == 403 && sibling.body.find(csrf) == std::string::npos);
+            restore.headers.back().second = "same-origin";
+            const auto restored = f.api.handle(restore);
+            require(restored.status == 200 && parse(restored.body)["csrfToken"] == csrf);
         });
         test("LAN automatic session requires same-origin intent and cannot authenticate remotely", [] {
             Fixture f;

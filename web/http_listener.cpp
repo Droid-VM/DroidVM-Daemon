@@ -6,18 +6,25 @@
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <cstdio>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <future>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
+#include <sstream>
 #include <thread>
+#include <vector>
 #ifdef _WIN32
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #endif
 
 namespace droidvm::web {
@@ -84,6 +91,102 @@ struct HeaderReader {
         return std::move(fields);
     }
 };
+struct SocketEndpoint {
+    std::array<unsigned char, 16> address{};
+    size_t size = 0;
+    uint16_t port = 0;
+};
+std::optional<SocketEndpoint> socket_endpoint(const sockaddr_storage& storage) {
+    SocketEndpoint result;
+    if (storage.ss_family == AF_INET) {
+        sockaddr_in value{}; std::memcpy(&value, &storage, sizeof(value));
+        std::memcpy(result.address.data(), &value.sin_addr, 4); result.size = 4; result.port = ntohs(value.sin_port);
+    } else if (storage.ss_family == AF_INET6) {
+        sockaddr_in6 value{}; std::memcpy(&value, &storage, sizeof(value));
+        std::memcpy(result.address.data(), &value.sin6_addr, 16); result.size = 16; result.port = ntohs(value.sin6_port);
+    } else return std::nullopt;
+    return result;
+}
+bool loopback(const SocketEndpoint& value) {
+    static constexpr unsigned char one[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    static constexpr unsigned char mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    const auto* address = value.address.data();
+    if (value.size == 4) return address[0] == 127;
+    return std::memcmp(address, one, 16) == 0 || (std::memcmp(address, mapped, 12) == 0 && address[12] == 127);
+}
+// /proc/net/tcp{,6} prints each 32-bit word of an address as the native-endian value
+// of its network-order bytes, followed by the port in hex.
+std::string proc_endpoint(const unsigned char* address, size_t size, uint16_t port) {
+    std::string result;
+    char text[16];
+    for (size_t offset = 0; offset < size; offset += 4) {
+        uint32_t word = 0; std::memcpy(&word, address + offset, 4);
+        std::snprintf(text, sizeof(text), "%08X", static_cast<unsigned int>(word));
+        result += text;
+    }
+    std::snprintf(text, sizeof(text), ":%04X", static_cast<unsigned int>(port));
+    return result + text;
+}
+// The UID owning the client end of a connection made from this device: that socket's
+// local endpoint is our peer and its remote endpoint is us.
+std::optional<unsigned long> socket_owner(const SocketEndpoint& client, const SocketEndpoint& server) {
+    struct Table { const char* path; std::string local, remote; };
+    std::vector<Table> tables;
+    if (client.size == 4) {
+        tables.push_back({"/proc/net/tcp", proc_endpoint(client.address.data(), 4, client.port),
+            proc_endpoint(server.address.data(), 4, server.port)});
+        // A dual-stack client socket reaches an IPv4 listener through IPv4-mapped addresses.
+        std::array<unsigned char, 16> mapped_client{}, mapped_server{};
+        mapped_client[10] = mapped_client[11] = mapped_server[10] = mapped_server[11] = 0xff;
+        std::memcpy(mapped_client.data() + 12, client.address.data(), 4);
+        std::memcpy(mapped_server.data() + 12, server.address.data(), 4);
+        tables.push_back({"/proc/net/tcp6", proc_endpoint(mapped_client.data(), 16, client.port),
+            proc_endpoint(mapped_server.data(), 16, server.port)});
+    } else {
+        tables.push_back({"/proc/net/tcp6", proc_endpoint(client.address.data(), 16, client.port),
+            proc_endpoint(server.address.data(), 16, server.port)});
+    }
+    // A table read in several chunks can skip a row while other sockets come and go: look twice.
+    for (int attempt = 0; attempt < 2; ++attempt) for (const auto& table : tables) {
+        std::ifstream input(table.path);
+        std::string line;
+        for (size_t row = 0; row < 65536 && std::getline(input, line); ++row) {
+            std::istringstream fields(line);
+            std::string slot, local, remote, state, queues, timer, retransmits, uid;
+            if (!(fields >> slot >> local >> remote >> state >> queues >> timer >> retransmits >> uid) ||
+                local != table.local || remote != table.remote) continue;
+            unsigned long value = 0;
+            const auto parsed = std::from_chars(uid.data(), uid.data() + uid.size(), value);
+            if (parsed.ec != std::errc{} || parsed.ptr != uid.data() + uid.size()) return std::nullopt;
+            return value;
+        }
+    }
+    return std::nullopt;
+}
+// HttpRequest::client, which browser sessions are bound to (SessionStore). A remote
+// client is its address. Every app on this device shares the loopback address and
+// the device's own addresses, and browsers send a host's cookies to every port of
+// that host, so another app could serve a port on 127.0.0.1, receive the paired
+// browser's cookie and replay it here. For a connection made from this device the
+// identity therefore also names the Android UID owning the client socket. Without
+// a readable /proc/net table it degrades to the address alone. Network thread: the
+// table is read only for connections from this device.
+std::string client_identity(lws_sockfd_type fd, const char* peer) {
+    std::string result(peer);
+    sockaddr_storage local{}, remote{};
+#ifdef _WIN32
+    int local_length = sizeof(local), remote_length = sizeof(remote);
+#else
+    socklen_t local_length = sizeof(local), remote_length = sizeof(remote);
+#endif
+    if (getsockname(fd, reinterpret_cast<sockaddr*>(&local), &local_length) != 0 ||
+        getpeername(fd, reinterpret_cast<sockaddr*>(&remote), &remote_length) != 0) return result;
+    const auto server = socket_endpoint(local), client = socket_endpoint(remote);
+    if (!server || !client || server->size != client->size) return result;
+    if (!loopback(*client) && client->address != server->address) return result;
+    if (const auto uid = socket_owner(*client, *server)) result += "/uid=" + std::to_string(*uid);
+    return result;
+}
 }
 struct HttpListener::Impl {
     struct Connection {
@@ -194,6 +297,7 @@ struct HttpListener::Impl {
         char peer[128]{};
         if (!lws_get_peer_simple(socket, peer, sizeof(peer)) || !config.allow_peer(peer)) return -1;
         auto item = std::make_unique<Connection>();
+        item->input.client = client_identity(lws_get_socket_fd(socket), peer);
         if (config.trusted_lan) {
             sockaddr_storage local_address{};
 #ifdef _WIN32

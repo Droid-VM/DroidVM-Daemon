@@ -40,6 +40,17 @@ struct SessionPersistence {
 // adapter can issue pairings/revoke another browser; HTTP never supplies a role.
 // Remembered credentials are persisted as digests; transient credentials and
 // CSRF secrets never survive a service generation.
+//
+// Every session is bound to the client it was created for (`client`, the
+// transport's HttpRequest::client: the kernel peer address and, for a process
+// on this device, the UID owning its socket). Browsers send a host's cookies to
+// every port of that host, so any service on the same address (a forwarded
+// guest port, another app listening on 127.0.0.1) can obtain the cookie; bound
+// to its client, a replayed cookie is useless elsewhere. Remaining limits: the
+// WebUI is plain HTTP, so an on-path observer of the LAN sees the cookie and
+// CSRF token and may also be able to spoof the client's address; clients that
+// share one address (NAT) share one identity; a client whose address changes
+// (new DHCP lease, IPv6 temporary address) has to pair again.
 class SessionStore {
 public:
     using Clock = std::chrono::steady_clock;
@@ -51,15 +62,16 @@ public:
     explicit SessionStore(SessionLimits limits = {}, Now now = Clock::now, Random random = {},
                           SessionPersistence persistence = {}, WallNow wall_now = WallClock::now);
     PairingGrant issue_pairing(const CallContext& local_admin);
-    SessionGrant exchange(std::string_view pairing_token, bool remember = false);
+    SessionGrant exchange(std::string_view pairing_token, bool remember = false, std::string_view client = {});
     // Only the transport may invoke this, after verifying the LAN opt-in and peer.
-    SessionGrant grant_local();
+    SessionGrant grant_local(std::string_view client = {});
     bool can_remember();
     void revoke_local();
     // csrf=nullopt for reads; mutations must supply the actual header (including
-    // an empty value when missing). WS liveness checks use touch=false.
+    // an empty value when missing). WS liveness checks use touch=false. A client
+    // other than the session's own is treated as an unknown credential.
     SessionView authenticate(std::string_view token, std::optional<std::string_view> csrf = std::nullopt,
-                             bool touch = true, bool trusted_lan = false);
+                             bool touch = true, bool trusted_lan = false, std::string_view client = {});
     void logout(std::string_view token, std::string_view csrf);
     void revoke(const CallContext& local_admin, std::string_view session_id);
     std::vector<std::string> session_ids(const CallContext& local_admin);
@@ -75,6 +87,7 @@ private:
         std::string token; SessionView view; Clock::time_point created, activity;
         std::shared_ptr<std::atomic<size_t>> displays = std::make_shared<std::atomic<size_t>>(0);
         WallClock::time_point expiry{};
+        std::string client{};
     };
     SessionLimits limits_;
     Now now_;
@@ -97,6 +110,7 @@ private:
     static void require_local_admin(const CallContext& caller);
     static bool equal(std::string_view left, std::string_view right);
     static bool valid(std::string_view value);
+    static bool valid_client(std::string_view value);
     Session& find(std::string_view token);
 };
 }

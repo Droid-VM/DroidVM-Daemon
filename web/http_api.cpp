@@ -135,6 +135,9 @@ std::string HttpApi::cookie(const HttpRequest& request, std::string_view name) {
     }
     return result;
 }
+SessionView HttpApi::authenticate(const HttpRequest& request, std::optional<std::string_view> csrf, bool touch) const {
+    return sessions_.authenticate(cookie(request), csrf, touch, request.trusted_lan, request.client);
+}
 Json::Value HttpApi::parse_pairing(const HttpRequest& request) {
     auto result = parse_object(request);
     if (!result["pairingToken"].isString() ||
@@ -298,9 +301,10 @@ HttpResponse HttpApi::guard_download(const HttpRequest& request, const SessionVi
     // Generation owns this session store for the lifetime of every stream;
     // standalone users must likewise retain their API/store.
     stream->read = [store = &sessions_, token = cookie(request), session_id = session.id,
-        principal = session.caller.principal, trusted_lan = request.trusted_lan, read = stream->read](uint64_t offset, size_t maximum) {
+        principal = session.caller.principal, trusted_lan = request.trusted_lan, client = request.client,
+        read = stream->read](uint64_t offset, size_t maximum) {
         const auto check = [&] {
-            const auto current = store->authenticate(token, std::nullopt, false, trusted_lan);
+            const auto current = store->authenticate(token, std::nullopt, false, trusted_lan, client);
             if (current.id != session_id || current.caller.principal != principal || !current.caller.administrator || !current.caller.manage_tasks)
                 throw ServiceError(ErrorCode::permission_denied, "Download session changed");
         };
@@ -325,7 +329,7 @@ HttpResponse HttpApi::handle(const HttpRequest& request) {
             if (request.method != "POST") return problem(405, "method_not_allowed");
             if (!request.trusted_lan) throw ServiceError(ErrorCode::permission_denied, "Local access unavailable");
             if (!parse_object(request).empty()) invalid();
-            const auto grant = sessions_.grant_local();
+            const auto grant = sessions_.grant_local(request.client);
             auto response = json(201, view_json(grant.session));
             response.headers.emplace_back("Set-Cookie", "droidvm-session=" + grant.token + "; Path=/; HttpOnly; SameSite=Strict");
             response.headers.emplace_back("Set-Cookie", "droidvm-local-logout=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
@@ -335,8 +339,11 @@ HttpResponse HttpApi::handle(const HttpRequest& request) {
             if (request.method == "POST") {
                 const auto input = parse_pairing(request);
                 const bool remember = input.get("remember", false).asBool();
-                const auto grant = sessions_.exchange(input["pairingToken"].asString(), remember);
+                const auto grant = sessions_.exchange(input["pairingToken"].asString(), remember, request.client);
                 auto response = json(201, view_json(grant.session));
+                // Plain HTTP (TLS is not built), so no Secure attribute. The cookie also
+                // reaches every other port of this host; the session is bound to this
+                // client so that such a copy cannot be replayed (SessionStore).
                 response.headers.emplace_back("Set-Cookie", "droidvm-session=" + grant.token + "; Path=/; HttpOnly; SameSite=Strict" +
                     (remember ? "; Max-Age=2592000" : ""));
                 response.headers.emplace_back("Set-Cookie", "droidvm-local-logout=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
@@ -344,18 +351,26 @@ HttpResponse HttpApi::handle(const HttpRequest& request) {
             }
             if (!request.body.empty()) invalid();
             if (request.method == "GET") {
-                try { return json(200, view_json(sessions_.authenticate(cookie(request), std::nullopt, true, request.trusted_lan))); }
+                // Both a restored session and a LAN session hand out the CSRF token, so the
+                // request must come from the WebUI's own script. The custom header requires a
+                // CORS preflight across origins, which this API rejects; check_origin already
+                // matched Origin when present. Fetch Metadata is absent on some plain HTTP LAN
+                // browsers, but must say same-origin when present.
+                const auto site = header(request, "sec-fetch-site");
+                const bool same_origin = header(request, "x-droidvm-session") == std::optional<std::string_view>("1") &&
+                    (!site || *site == "same-origin");
+                try {
+                    // Without that evidence a caller learns only whether its cookie is valid.
+                    const auto view = authenticate(request, std::nullopt, same_origin);
+                    if (!same_origin) throw ServiceError(ErrorCode::permission_denied, "Session origin rejected");
+                    return json(200, view_json(view));
+                }
                 catch (const ServiceError& error) {
                     if (error.code() != ErrorCode::unauthenticated || !request.trusted_lan ||
                         !cookie(request, "droidvm-local-logout").empty()) throw;
                 }
-                // The custom header requires a CORS preflight across origins, which this
-                // API rejects. Fetch Metadata is absent on some plain HTTP LAN browsers.
-                const auto site = header(request, "sec-fetch-site");
-                if (header(request, "x-droidvm-session") != std::optional<std::string_view>("1") ||
-                    (site && *site != "same-origin"))
-                    throw ServiceError(ErrorCode::permission_denied, "Local session origin rejected");
-                const auto grant = sessions_.grant_local();
+                if (!same_origin) throw ServiceError(ErrorCode::permission_denied, "Local session origin rejected");
+                const auto grant = sessions_.grant_local(request.client);
                 auto response = json(200, view_json(grant.session));
                 response.headers.emplace_back("Set-Cookie", "droidvm-session=" + grant.token + "; Path=/; HttpOnly; SameSite=Strict");
                 return response;
@@ -364,7 +379,7 @@ HttpResponse HttpApi::handle(const HttpRequest& request) {
                 const auto csrf = header(request, "x-droidvm-csrf");
                 HttpResponse response{204, {{"Cache-Control", "no-store"}}, {}};
                 try {
-                    (void)sessions_.authenticate(cookie(request), csrf.value_or(""), true, request.trusted_lan);
+                    (void)authenticate(request, csrf.value_or(""), true);
                     sessions_.logout(cookie(request), csrf.value_or(""));
                 } catch (const ServiceError& error) {
                     if (error.code() != ErrorCode::unauthenticated) throw;
@@ -403,7 +418,7 @@ HttpResponse HttpApi::handle(const HttpRequest& request) {
                 response.headers.emplace_back("Allow", begin || append || finish ? "POST" : file ? "GET" : "GET, DELETE"); return response;
             }
             const auto csrf = mutation ? std::optional(header(request, "x-droidvm-csrf").value_or("")) : std::nullopt;
-            const auto session = sessions_.authenticate(cookie(request), csrf, true, request.trusted_lan);
+            const auto session = authenticate(request, csrf, true);
             if (!session.caller.administrator || !session.caller.manage_tasks)
                 throw ServiceError(ErrorCode::permission_denied, "Package transfer permission required");
             if (image ? !image_uploads_available(resources_.image_uploads) : !transfers_available(resources_.package_transfers)) return problem(501, "unsupported");
@@ -447,7 +462,7 @@ HttpResponse HttpApi::handle(const HttpRequest& request) {
                 auto response = problem(405, "method_not_allowed"); response.headers.emplace_back("Allow", "GET"); return response;
             }
             if (!request.body.empty()) invalid();
-            const auto session = sessions_.authenticate(cookie(request), std::nullopt, true, request.trusted_lan);
+            const auto session = authenticate(request, std::nullopt, true);
             if (!session.caller.administrator || !session.caller.manage_tasks)
                 throw ServiceError(ErrorCode::permission_denied, "Web service permission required");
             if (!resources_.web_service.read) return problem(501, "unsupported");
@@ -459,7 +474,7 @@ HttpResponse HttpApi::handle(const HttpRequest& request) {
                 auto response = problem(405, "method_not_allowed"); response.headers.emplace_back("Allow", "GET"); return response;
             }
             if (!request.body.empty()) invalid();
-            const auto session = sessions_.authenticate(cookie(request), std::nullopt, true, request.trusted_lan);
+            const auto session = authenticate(request, std::nullopt, true);
             if (!session.caller.administrator) throw ServiceError(ErrorCode::permission_denied, "Host preference permission required");
             const auto& operations = request.path == "/api/v1/host/disk-defaults" ? resources_.disk_defaults : request.path == "/api/v1/host/usb-acm" ? resources_.usb_acm : request.path == "/api/v1/host/android-display" ? resources_.android_display : resources_.host_preferences;
             if (!operations.read) return problem(501, "unsupported");
@@ -471,7 +486,7 @@ HttpResponse HttpApi::handle(const HttpRequest& request) {
                 auto response = problem(405, "method_not_allowed"); response.headers.emplace_back("Allow", "GET"); return response;
             }
             if (!request.body.empty()) invalid();
-            const auto session = sessions_.authenticate(cookie(request), std::nullopt, true, request.trusted_lan);
+            const auto session = authenticate(request, std::nullopt, true);
             if (!session.caller.administrator) throw ServiceError(ErrorCode::permission_denied, "Hugepage process permission required");
             std::string source = "auto";
             constexpr std::string_view base = "/api/v1/host/hugepage-processes";
@@ -487,7 +502,7 @@ HttpResponse HttpApi::handle(const HttpRequest& request) {
             if (request.method != "POST") {
                 auto response = problem(405, "method_not_allowed"); response.headers.emplace_back("Allow", "POST"); return response;
             }
-            const auto session = sessions_.authenticate(cookie(request), header(request, "x-droidvm-csrf").value_or(""), true, request.trusted_lan);
+            const auto session = authenticate(request, header(request, "x-droidvm-csrf").value_or(""), true);
             if (!session.caller.administrator) throw ServiceError(ErrorCode::permission_denied, "Hugepage process permission required");
             if (!resources_.hugepage_processes.stack) return problem(501, "unsupported");
             const auto input = parse_object(request);
@@ -502,7 +517,7 @@ HttpResponse HttpApi::handle(const HttpRequest& request) {
                 auto response = problem(405, "method_not_allowed"); response.headers.emplace_back("Allow", "GET"); return response;
             }
             if (!request.body.empty()) invalid();
-            const auto session = sessions_.authenticate(cookie(request), std::nullopt, true, request.trusted_lan);
+            const auto session = authenticate(request, std::nullopt, true);
             if (request.path == "/api/v1/capabilities") {
                 Json::Value result; result["server"] = server_json(); result["context"] = context_json(session);
                 return json(200, result);
@@ -516,7 +531,7 @@ HttpResponse HttpApi::handle(const HttpRequest& request) {
                 auto response = problem(405, "method_not_allowed"); response.headers.emplace_back("Allow", "GET"); return response;
             }
             if (!request.body.empty()) invalid();
-            const auto session = sessions_.authenticate(cookie(request), std::nullopt, true, request.trusted_lan);
+            const auto session = authenticate(request, std::nullopt, true);
             if (!session.caller.administrator) throw ServiceError(ErrorCode::permission_denied, "Resource permission required");
             const bool network = request.path.starts_with("/api/v1/networks/");
             auto id = request.path.substr(network ? std::string_view("/api/v1/networks/").size() : std::string_view("/api/v1/disks/").size());
@@ -534,7 +549,7 @@ HttpResponse HttpApi::handle(const HttpRequest& request) {
                 auto response = problem(405, "method_not_allowed"); response.headers.emplace_back("Allow", "GET"); return response;
             }
             if (!request.body.empty()) invalid();
-            const auto session = sessions_.authenticate(cookie(request), std::nullopt, true, request.trusted_lan);
+            const auto session = authenticate(request, std::nullopt, true);
             if (!session.caller.administrator) throw ServiceError(ErrorCode::permission_denied, "Resource permission required");
             const auto& list = request.path == "/api/v1/disks" ? resources_.disks :
                 request.path == "/api/v1/networks" ? resources_.networks :
@@ -553,7 +568,7 @@ HttpResponse HttpApi::handle(const HttpRequest& request) {
             if (request.method != "GET") {
                 auto response = problem(405, "method_not_allowed"); response.headers.emplace_back("Allow", "GET"); return response;
             }
-            const auto session = sessions_.authenticate(cookie(request), std::nullopt, true, request.trusted_lan);
+            const auto session = authenticate(request, std::nullopt, true);
             if (!session.caller.administrator || !session.caller.manage_tasks)
                 throw ServiceError(ErrorCode::permission_denied, "Package export permission required");
             if (!request.body.empty()) invalid();
@@ -567,7 +582,7 @@ HttpResponse HttpApi::handle(const HttpRequest& request) {
             if (request.method != "GET") {
                 auto response = problem(405, "method_not_allowed"); response.headers.emplace_back("Allow", "GET"); return response;
             }
-            const auto session = sessions_.authenticate(cookie(request), std::nullopt, true, request.trusted_lan);
+            const auto session = authenticate(request, std::nullopt, true);
             if (!session.caller.administrator || !session.caller.manage_tasks)
                 throw ServiceError(ErrorCode::permission_denied, "Rescue permission required");
             if (!request.body.empty()) invalid();
@@ -581,7 +596,7 @@ HttpResponse HttpApi::handle(const HttpRequest& request) {
                 auto response = problem(405, "method_not_allowed"); response.headers.emplace_back("Allow", "GET"); return response;
             }
             if (!request.body.empty()) invalid();
-            const auto session = sessions_.authenticate(cookie(request), std::nullopt, true, request.trusted_lan);
+            const auto session = authenticate(request, std::nullopt, true);
             if (!resources_.display_source || !resources_.display_source->list || !resources_.display_source->open) return problem(501, "unsupported");
             auto result = vm_display_list(*resources_.display_source, session.caller, request.path.substr(std::string_view("/api/v1/vm-displays/").size()));
             result["context"] = context_json(session); return json(200, result);
@@ -591,7 +606,7 @@ HttpResponse HttpApi::handle(const HttpRequest& request) {
             if (request.method != "GET") {
                 auto response = problem(405, "method_not_allowed"); response.headers.emplace_back("Allow", "GET"); return response;
             }
-            const auto session = sessions_.authenticate(cookie(request), std::nullopt, true, request.trusted_lan);
+            const auto session = authenticate(request, std::nullopt, true);
             if (!session.caller.administrator || (rescue && !session.caller.manage_tasks))
                 throw ServiceError(ErrorCode::permission_denied, "Terminal permission required");
             if (!request.body.empty()) invalid();
@@ -622,7 +637,7 @@ HttpResponse HttpApi::handle(const HttpRequest& request) {
                 auto response = problem(405, "method_not_allowed"); response.headers.emplace_back("Allow", "GET"); return response;
             }
             if (!request.body.empty()) invalid();
-            const auto session = sessions_.authenticate(cookie(request), std::nullopt, true, request.trusted_lan);
+            const auto session = authenticate(request, std::nullopt, true);
             if (!session.caller.administrator || !session.caller.manage_tasks)
                 throw ServiceError(ErrorCode::permission_denied, "Configuration permission required");
             if (!resources_.configuration_backup.file) return problem(501, "unsupported");
@@ -640,7 +655,7 @@ HttpResponse HttpApi::handle(const HttpRequest& request) {
             if (request.method != "POST") {
                 auto response = problem(405, "method_not_allowed"); response.headers.emplace_back("Allow", "POST"); return response;
             }
-            const auto session = sessions_.authenticate(cookie(request), header(request, "x-droidvm-csrf").value_or(""), true, request.trusted_lan);
+            const auto session = authenticate(request, header(request, "x-droidvm-csrf").value_or(""), true);
             if (!session.caller.administrator || !session.caller.manage_tasks)
                 throw ServiceError(ErrorCode::permission_denied, "Configuration permission required");
             if (!configuration.invoke) return problem(501, "unsupported");
@@ -669,7 +684,7 @@ HttpResponse HttpApi::handle(const HttpRequest& request) {
             if (request.method != "POST") {
                 auto response = problem(405, "method_not_allowed"); response.headers.emplace_back("Allow", "POST"); return response;
             }
-            const auto session = sessions_.authenticate(cookie(request), header(request, "x-droidvm-csrf").value_or(""), true, request.trusted_lan);
+            const auto session = authenticate(request, header(request, "x-droidvm-csrf").value_or(""), true);
             if (!logs_.clear) return problem(501, "unsupported");
             auto input = parse_object(request);
             if (input.size() != 4 || !input["context"].isObject() || input["context"].size() != 2 ||
@@ -687,7 +702,7 @@ HttpResponse HttpApi::handle(const HttpRequest& request) {
                 auto response = problem(405, "method_not_allowed"); response.headers.emplace_back("Allow", read ? "POST" : "GET"); return response;
             }
             const auto csrf = read ? std::optional(header(request, "x-droidvm-csrf").value_or("")) : std::nullopt;
-            const auto session = sessions_.authenticate(cookie(request), csrf, true, request.trusted_lan);
+            const auto session = authenticate(request, csrf, true);
             if (!session.caller.administrator) throw ServiceError(ErrorCode::permission_denied, "Log permission required");
             if (!logs_.list || !logs_.read) return problem(501, "unsupported");
             Json::Value result;
@@ -707,7 +722,7 @@ HttpResponse HttpApi::handle(const HttpRequest& request) {
         }
         if ((request.path == "/api/v1/agent-recovery" || request.path == "/api/v1/disk-recovery") && request.method == "GET") {
             const auto& recovery = request.path == "/api/v1/agent-recovery" ? resources_.agent_recovery : resources_.disk_recovery;
-            const auto session = sessions_.authenticate(cookie(request), std::nullopt, true, request.trusted_lan);
+            const auto session = authenticate(request, std::nullopt, true);
             if (!session.caller.administrator || !session.caller.manage_tasks) throw ServiceError(ErrorCode::permission_denied, "Disk recovery permission required");
             if (!request.body.empty()) invalid();
             if (!recovery.status) return problem(501, "unsupported");
@@ -765,7 +780,7 @@ HttpResponse HttpApi::handle(const HttpRequest& request) {
                 auto response = problem(405, "method_not_allowed"); response.headers.emplace_back("Allow", (recovery || agent_recovery) && submit ? "GET, POST" : submit ? "POST" : "GET"); return response;
             }
             const auto csrf = submit ? std::optional(header(request, "x-droidvm-csrf").value_or("")) : std::nullopt;
-            const auto session = sessions_.authenticate(cookie(request), csrf, true, request.trusted_lan);
+            const auto session = authenticate(request, csrf, true);
             if (!session.caller.administrator || !session.caller.manage_tasks) throw ServiceError(ErrorCode::permission_denied, "VM operation permission required");
             if (!operations.submit || !operations.find) return problem(501, "unsupported");
             Json::Value result;
@@ -795,7 +810,7 @@ HttpResponse HttpApi::handle(const HttpRequest& request) {
         if (request.path.starts_with("/api/v1/tasks/receipts/")) {
             if (request.method != "GET") return problem(405, "method_not_allowed");
             if (!request.body.empty()) invalid();
-            const auto session = sessions_.authenticate(cookie(request), std::nullopt, true, request.trusted_lan);
+            const auto session = authenticate(request, std::nullopt, true);
             if (!session.caller.administrator || !session.caller.manage_tasks)
                 throw ServiceError(ErrorCode::permission_denied, "Recovery permission required");
             if (!tasks_.receipt) return problem(404, "not_found");
@@ -814,7 +829,7 @@ HttpResponse HttpApi::handle(const HttpRequest& request) {
                 auto response = problem(405, "method_not_allowed"); response.headers.emplace_back("Allow", cancel ? "POST" : "GET"); return response;
             }
             const auto csrf = cancel ? std::optional(header(request, "x-droidvm-csrf").value_or("")) : std::nullopt;
-            const auto session = sessions_.authenticate(cookie(request), csrf, true, request.trusted_lan);
+            const auto session = authenticate(request, csrf, true);
             if (!session.caller.manage_tasks) throw ServiceError(ErrorCode::permission_denied, "Task permission required");
             Json::Value result;
             if (cancel) {
@@ -918,7 +933,7 @@ SessionView HttpApi::authorize_stream(const HttpRequest& request, bool touch) {
     if (request.method != "GET" || !request.body.empty()) invalid();
     check_origin(request, true);
     // The stream router still checks path, target and capability before upgrade.
-    return sessions_.authenticate(cookie(request), std::nullopt, touch, request.trusted_lan);
+    return authenticate(request, std::nullopt, touch);
 }
 Json::Value HttpApi::parse_stream_frame(const std::string& frame) {
     if (frame.empty() || frame.size() > 4096) invalid();
@@ -930,7 +945,7 @@ SessionView HttpApi::authorize_events(const HttpRequest& request, const Json::Va
     if (subscription.isNull()) return view; // Upgrade / periodic revocation check.
     if (!subscription.isObject() || subscription.size() != 4 || subscription["type"] != "subscribe" ||
         !subscription["csrfToken"].isString() || !subscription.isMember("cursor")) invalid();
-    const auto checked = sessions_.authenticate(cookie(request), subscription["csrfToken"].asString(), false, request.trusted_lan);
+    const auto checked = authenticate(request, subscription["csrfToken"].asString(), false);
     if (subscription["context"] != context_json(checked)) throw ServiceError(ErrorCode::conflict, "Session context changed");
     return checked;
 }
@@ -944,7 +959,7 @@ SessionView HttpApi::authorize_terminal(const HttpRequest& request, const Json::
         throw ServiceError(ErrorCode::permission_denied, "Terminal permission required");
     if (frame.isNull()) return view;
     if (!frame.isObject() || frame.size() != 7 || frame["type"] != "open" || !frame["csrfToken"].isString()) invalid();
-    const auto checked = sessions_.authenticate(cookie(request), frame["csrfToken"].asString(), false, request.trusted_lan);
+    const auto checked = authenticate(request, frame["csrfToken"].asString(), false);
     if (frame["context"] != context_json(checked)) throw ServiceError(ErrorCode::conflict, "Session context changed");
     return checked;
 }
@@ -955,7 +970,7 @@ SessionView HttpApi::authorize_display(const HttpRequest& request, const Json::V
     if (!view.caller.administrator) throw ServiceError(ErrorCode::permission_denied, "Display permission required");
     if (frame.isNull()) return view;
     if (!frame.isObject() || frame.size() != 6 || frame["type"] != "open" || !frame["csrfToken"].isString()) invalid();
-    const auto checked = sessions_.authenticate(cookie(request), frame["csrfToken"].asString(), false, request.trusted_lan);
+    const auto checked = authenticate(request, frame["csrfToken"].asString(), false);
     if (frame["context"] != context_json(checked)) throw ServiceError(ErrorCode::conflict, "Display context changed");
     return checked;
 }

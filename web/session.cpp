@@ -53,6 +53,7 @@ void SessionStore::persist() {
             item["id"] = session.view.id;
             item["manage_tasks"] = session.view.caller.manage_tasks;
             item["administrator"] = session.view.caller.administrator;
+            item["client"] = session.client;
             item["expires_at"] = Json::Int64(std::chrono::duration_cast<std::chrono::seconds>(
                 session.expiry.time_since_epoch()).count());
             value["sessions"].append(std::move(item));
@@ -81,6 +82,10 @@ void SessionStore::restore() {
             !item["id"].isString() || !valid(item["id"].asString()) ||
             !item["manage_tasks"].isBool() || !item["administrator"].isBool() ||
             !item["expires_at"].isInt64()) invalid();
+        // A record saved before sessions were bound to their client has no binding.
+        // Restoring it would accept its cookie from any client, so that browser pairs again.
+        if (!item.isMember("client")) continue;
+        if (!item["client"].isString() || !valid_client(item["client"].asString())) invalid();
         const auto expiry = item["expires_at"].asInt64();
         if (expiry <= wall_seconds) continue;
         if (expiry - wall_seconds > std::chrono::duration_cast<std::chrono::seconds>(remember_ttl).count()) invalid();
@@ -92,6 +97,7 @@ void SessionStore::restore() {
         SessionView view{id, std::move(caller), {}, true, false};
         Session session{hash, std::move(view), now, now};
         session.expiry = WallClock::time_point(std::chrono::seconds(expiry));
+        session.client = item["client"].asString();
         sessions_.push_back(std::move(session));
         sessions_.back().view.csrf = secret();
     }
@@ -100,6 +106,10 @@ bool SessionStore::valid(std::string_view value) {
     return value.size() == 64 && std::all_of(value.begin(), value.end(), [](char c) {
         return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
     });
+}
+bool SessionStore::valid_client(std::string_view value) {
+    // Opaque transport identity; empty means a caller without a transport (tests, adapters).
+    return value.size() <= 192 && std::all_of(value.begin(), value.end(), [](char c) { return c > ' ' && c <= '~'; });
 }
 bool SessionStore::equal(std::string_view left, std::string_view right) {
     if (left.size() != right.size()) return false;
@@ -165,7 +175,8 @@ void SessionStore::throttle(Clock::time_point now) {
         throw ServiceError(ErrorCode::resource_exhausted, "Pairing exchange rate exceeded");
     ++attempts_;
 }
-SessionGrant SessionStore::exchange(std::string_view pairing_token, bool remember) {
+SessionGrant SessionStore::exchange(std::string_view pairing_token, bool remember, std::string_view client) {
+    if (!valid_client(client)) throw ServiceError(ErrorCode::invalid_argument, "Invalid browser client");
     std::lock_guard lock(mutex_);
     const auto now = now_();
     expire(now);
@@ -184,12 +195,14 @@ SessionGrant SessionStore::exchange(std::string_view pairing_token, bool remembe
     SessionGrant result{token, view};
     Session session{remember ? digest(token) : std::move(token), std::move(view), now, now};
     if (remember) session.expiry = std::chrono::time_point_cast<std::chrono::seconds>(wall_now_() + remember_ttl);
+    session.client = std::string(client);
     sessions_.push_back(std::move(session));
     pairings_.erase(pairing);
     if (remember) persist();
     return result;
 }
-SessionGrant SessionStore::grant_local() {
+SessionGrant SessionStore::grant_local(std::string_view client) {
+    if (!valid_client(client)) throw ServiceError(ErrorCode::invalid_argument, "Invalid browser client");
     std::lock_guard lock(mutex_);
     const auto now = now_();
     expire(now);
@@ -201,6 +214,7 @@ SessionGrant SessionStore::grant_local() {
     // Reserve the public identity before generating the third independent secret.
     SessionView view{identity, {"web:" + identity, true, true, true}, {}, false, true};
     sessions_.push_back({token, std::move(view), now, now});
+    sessions_.back().client = std::string(client);
     try { sessions_.back().view.csrf = secret(); }
     catch (...) { sessions_.pop_back(); throw; }
     return {std::move(token), sessions_.back().view};
@@ -215,12 +229,14 @@ SessionStore::Session& SessionStore::find(std::string_view token) {
     return *session;
 }
 SessionView SessionStore::authenticate(std::string_view token, std::optional<std::string_view> csrf, bool touch,
-                                       bool trusted_lan) {
+                                       bool trusted_lan, std::string_view client) {
     std::lock_guard lock(mutex_);
     const auto now = now_();
     expire(now);
     auto& session = find(token);
     if (session.view.lan_only && !trusted_lan) denied();
+    // A cookie presented by any other client was replayed (cookies are shared by every port).
+    if (!equal(session.client, client)) denied();
     if (csrf && (!valid(*csrf) || !equal(*csrf, session.view.csrf)))
         throw ServiceError(ErrorCode::permission_denied, "Invalid CSRF token");
     auto result = session.view;

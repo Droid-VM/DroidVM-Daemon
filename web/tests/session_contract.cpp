@@ -264,6 +264,42 @@ int main() {
             f.restart();
             rejects(ErrorCode::unauthenticated, [&] { f.store->authenticate(temporary.token, std::nullopt, true, true); });
         });
+        test("sessions are bound to the client they were created for", [] {
+            Fixture f;
+            const auto grant = f.store.exchange(f.store.issue_pairing(local).token, false, "192.0.2.10");
+            require(f.store.authenticate(grant.token, std::nullopt, true, false, "192.0.2.10").id == grant.session.id);
+            for (const auto* other : {"192.0.2.11", "127.0.0.1/uid=10200", ""}) {
+                rejects(ErrorCode::unauthenticated, [&] { f.store.authenticate(grant.token, std::nullopt, true, false, other); });
+                rejects(ErrorCode::unauthenticated, [&] { f.store.authenticate(grant.token, grant.session.csrf, false, false, other); });
+            }
+            const auto lan = f.store.grant_local("192.0.2.12");
+            f.store.authenticate(lan.token, lan.session.csrf, true, true, "192.0.2.12");
+            rejects(ErrorCode::unauthenticated, [&] { f.store.authenticate(lan.token, std::nullopt, true, true, "192.0.2.10"); });
+            const auto pairing = f.store.issue_pairing(local);
+            for (const std::string& invalid : {std::string("bad client"), std::string("client\n"), std::string(193, 'a')}) {
+                rejects(ErrorCode::invalid_argument, [&] { f.store.exchange(pairing.token, false, invalid); });
+                rejects(ErrorCode::invalid_argument, [&] { f.store.grant_local(invalid); });
+            }
+            // A rejected client identity never consumes the pairing.
+            const auto bound = f.store.exchange(pairing.token, false, std::string(192, 'a'));
+            f.store.authenticate(bound.token, std::nullopt, true, false, std::string(192, 'a'));
+        });
+        test("remembered sessions keep their client binding and unbound records are dropped", [] {
+            RememberFixture f;
+            const auto grant = f.store->exchange(f.store->issue_pairing(local).token, true, "192.0.2.20");
+            require(f.disk["sessions"].size() == 1 && f.disk["sessions"][0]["client"] == "192.0.2.20");
+            f.restart();
+            f.store->authenticate(grant.token, std::nullopt, true, false, "192.0.2.20");
+            rejects(ErrorCode::unauthenticated, [&] { f.store->authenticate(grant.token, std::nullopt, true, false, "192.0.2.21"); });
+            f.disk["sessions"][0].removeMember("client"); // Saved before sessions were bound.
+            f.restart();
+            require(f.store->can_remember());
+            rejects(ErrorCode::unauthenticated, [&] { f.store->authenticate(grant.token, std::nullopt, true, false, "192.0.2.20"); });
+            rejects(ErrorCode::unauthenticated, [&] { f.store->authenticate(grant.token); });
+            f.disk["sessions"][0]["client"] = "bad client";
+            f.restart();
+            require(!f.store->can_remember());
+        });
         test("failed remember or revoke commits retire all active credentials", [] {
             RememberFixture f;
             const auto grant = f.login();
