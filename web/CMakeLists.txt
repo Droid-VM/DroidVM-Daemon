@@ -10,6 +10,19 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 endif()
 
 option(DROIDVM_WEB_HTTP_TRANSPORT "Build the native HTTP listener (does not enable it at runtime)" OFF)
+# IDE (Android Studio) project sync only: missing generated web inputs become
+# warnings so the native targets can still be indexed. Never use for builds.
+option(DROIDVM_WEB_SYNC_ONLY "Configure without missing libwebsockets/WebUI inputs, for IDE sync only" OFF)
+if(DROIDVM_WEB_HTTP_TRANSPORT AND DROIDVM_WEB_SYNC_ONLY AND NOT EXISTS "${DROIDVM_WEB_LWS_DIR}/CMakeLists.txt")
+    message(WARNING "DROIDVM_WEB_SYNC_ONLY: libwebsockets source not found at '${DROIDVM_WEB_LWS_DIR}'; "
+        "configuring without the HTTP transport (this configuration cannot build the release daemon)")
+    # Shadow the cache option here and in the including directory, which
+    # links droidvm_web_http into droidvmd only if(DROIDVM_WEB_HTTP_TRANSPORT).
+    set(DROIDVM_WEB_HTTP_TRANSPORT OFF)
+    if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+        set(DROIDVM_WEB_HTTP_TRANSPORT OFF PARENT_SCOPE)
+    endif()
+endif()
 if(DROIDVM_WEB_HTTP_TRANSPORT)
     find_package(Threads REQUIRED)
     include("${CMAKE_CURRENT_SOURCE_DIR}/lws.cmake")
@@ -224,7 +237,11 @@ if(NOT TARGET droidvm_daemon_json)
 endif()
 add_library(droidvm_web_api STATIC http_api.cpp vm_read_model.cpp async_http.cpp listen_plan.cpp vm_display_metadata.cpp host_overview.cpp)
 set(DROIDVM_WEB_ASSETS_CPP "" CACHE FILEPATH "Generated production WebUI asset translation unit")
-if(DROIDVM_WEB_ASSETS_CPP)
+if(DROIDVM_WEB_ASSETS_CPP AND NOT EXISTS "${DROIDVM_WEB_ASSETS_CPP}" AND DROIDVM_WEB_SYNC_ONLY)
+    message(WARNING "DROIDVM_WEB_SYNC_ONLY: WebUI bundle '${DROIDVM_WEB_ASSETS_CPP}' not generated yet; "
+        "using static_assets_empty.cpp (this configuration cannot build the release daemon)")
+    target_sources(droidvm_web_api PRIVATE static_assets_empty.cpp)
+elseif(DROIDVM_WEB_ASSETS_CPP)
     if(NOT EXISTS "${DROIDVM_WEB_ASSETS_CPP}")
         message(FATAL_ERROR "Generate the production WebUI bundle before configuring native targets")
     endif()
