@@ -74,7 +74,14 @@ bool direct_lan_peer(const ListenPlan& plan, std::string_view peer, std::string_
     const auto source = ip(peer), destination = ip(local);
     if (plan.scope != ListenScope::lan || !source || !destination || !unicast(*source) ||
             !unicast(*destination) || loopback(*source) || loopback(*destination)) return false;
-    const auto address = canonical(*destination);
+    const auto address = canonical(*destination), origin = canonical(*source);
+    // A process on this device connecting to the device's own LAN address arrives with that
+    // address (or another of the device's LAN addresses) as its source: any installed app, or a
+    // gVisor guest routed through the host, never a peer on the network. Such a connection may
+    // still use the listener, but it must pair like any other client.
+    if (std::any_of(plan.endpoints.begin(), plan.endpoints.end(), [&](const auto& endpoint) {
+            return !endpoint.unrestricted && !endpoint.interface_name.empty() && endpoint.address == origin;
+        })) return false;
     return std::any_of(plan.endpoints.begin(), plan.endpoints.end(), [&](const auto& endpoint) {
         return !endpoint.unrestricted && !endpoint.interface_name.empty() && endpoint.address == address && endpoint.allows(peer);
     });

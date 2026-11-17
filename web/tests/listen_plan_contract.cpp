@@ -158,6 +158,14 @@ int main() {
             require(!direct_lan_peer(plan, "192.168.5.9", "127.0.0.1"));
             require(!direct_lan_peer(make_listen_plan(f.snapshot, ListenScope::all), "192.168.5.9", "192.168.5.4"));
         });
+        test("automatic login never trusts this device reaching its own LAN address", [] {
+            Fixture f; const auto plan = f.plan();
+            // The listener still admits the connection (an on-device browser can pair) ...
+            require(endpoint(plan, "192.168.5.4").allows("192.168.5.4"));
+            // ... but a local app or gVisor guest is not a LAN peer for pairing-free login.
+            require(!direct_lan_peer(plan, "192.168.5.4", "192.168.5.4"));
+            require(!direct_lan_peer(plan, "::ffff:192.168.5.4", "::ffff:192.168.5.4"));
+        });
         std::cout << count << " listen plan contract checks passed\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
