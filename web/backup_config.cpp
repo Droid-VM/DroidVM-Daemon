@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "backup_config.h"
+#include "package_imports.h"
 #include "task_adapter.h"
 #include "common/wire.h"
 #include <set>
@@ -32,6 +33,23 @@ Json::Value preview_view(const Json::Value& value) {
         if (added + replaced != total || (!category["present"].asBool() && total)) invalid();
         row["count"] = Json::UInt64(total); row["added"] = Json::UInt64(added); row["replaced"] = Json::UInt64(replaced);
     }
+    // VMs whose options reach the host; a commit removes those options unless acceptHostAccess.
+    const auto& listed = value["host_access"];
+    if (!listed.isArray() || listed.size() > 32) invalid();
+    result["hostAccess"] = Json::Value(Json::arrayValue);
+    for (const auto& vm : listed) {
+        if (!vm.isObject() || !vm["name"].isString() || !vm["replaces"].isBool()) invalid();
+        const auto name = vm["name"].asString();
+        if (name.size() > 4096 || name.find('\0') != std::string::npos) invalid();
+        Json::Value row;
+        row["vmId"] = id(vm["id"]); row["name"] = name; row["replaces"] = vm["replaces"];
+        row["findings"] = project_host_access(vm["host_access"]);
+        row["findingCount"] = Json::UInt64(count(vm["host_access_count"], 1u << 20));
+        if (row["findings"].empty() || row["findingCount"].asUInt64() < row["findings"].size()) invalid();
+        result["hostAccess"].append(std::move(row));
+    }
+    result["hostAccessVmCount"] = Json::UInt64(count(value["host_access_vms"], backup_import_limit));
+    if (result["hostAccessVmCount"].asUInt64() < result["hostAccess"].size()) invalid();
     return result;
 }
 }
@@ -82,16 +100,20 @@ ConfigurationBackupOperations backup_configuration(TaskService& tasks, BackupCon
             if (input.size() != 1) invalid();
             bindings.abort(caller, id(input["uploadId"]));
         } else if (operation == "commit") {
-            if (input.size() != 3) invalid();
+            // acceptHostAccess (optional, default false) keeps the host access the preview listed.
+            const bool decided = input.isMember("acceptHostAccess");
+            if (input.size() != (decided ? 4u : 3u) || (decided && !input["acceptHostAccess"].isBool())) invalid();
+            const bool accept = decided && input["acceptHostAccess"].asBool();
             const auto upload = id(input["uploadId"]), token = id(input["previewToken"]);
             TaskSpec spec{"configuration_backup", "configuration", 2048, true, true};
-            spec.request_id = id(input["requestId"]); spec.request_signature = "configuration_backup:" + upload + ":" + token;
-            const auto ref = tasks.submit(caller, std::move(spec), [bindings, caller, upload, token](TaskControl& control) {
+            spec.request_id = id(input["requestId"]);
+            spec.request_signature = "configuration_backup:" + upload + ":" + token + (accept ? ":accept-host-access" : "");
+            const auto ref = tasks.submit(caller, std::move(spec), [bindings, caller, upload, token, accept](TaskControl& control) {
                 if (!control.enter_commit()) {
                     try { bindings.abort(caller, upload); } catch (...) {}
                     return TaskCompletion::cancelled();
                 }
-                auto receipt = bindings.commit(caller, upload, token);
+                auto receipt = bindings.commit(caller, upload, token, accept);
                 auto projected = project_configuration_backup(receipt);
                 if (projected.isNull()) throw ServiceError(ErrorCode::internal, "Invalid backup commit receipt");
                 // Retain only the reviewed receipt, never the raw document or a

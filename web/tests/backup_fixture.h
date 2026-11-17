@@ -12,6 +12,7 @@ struct FixtureBackup : std::enable_shared_from_this<FixtureBackup> {
     std::mutex mutex;
     std::map<std::string, Upload> uploads;
     unsigned commits = 0;
+    bool accepted_host_access = false;
     std::string imported;
     Upload& find(const droidvm::CallContext& caller, const std::string& id) {
         const auto row = uploads.find(id);
@@ -53,12 +54,15 @@ struct FixtureBackup : std::enable_shared_from_this<FixtureBackup> {
                     row["count"] = present ? document[name].size() : 0;
                     row["added"] = row["count"]; row["replaced"] = 0;
                 }
+                // The fixture never inspects VM options; the native preview lists host access here.
+                result["host_access"] = Json::Value(Json::arrayValue); result["host_access_vms"] = 0;
                 result["private"] = "fixture-backup-proof"; upload.summary = result; return result;
             },
-            [self](const auto& caller, const auto& id, const auto& token) {
+            [self](const auto& caller, const auto& id, const auto& token, bool accept_host_access) {
                 std::lock_guard lock(self->mutex); auto& upload = self->find(caller, id);
                 if (upload.token.empty() || upload.token != token)
                     throw droidvm::ServiceError(droidvm::ErrorCode::conflict, "Backup preview changed");
+                self->accepted_host_access = accept_host_access;
                 self->imported = upload.bytes; self->uploads.erase(id); ++self->commits;
                 const auto document = droidvm::wire::parse(self->imported);
                 Json::Value result;

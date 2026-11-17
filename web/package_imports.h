@@ -11,4 +11,7 @@ using SubmitPackageImport = std::function<TaskRef(const CallContext&, const Json
 PackageImportOperations package_imports(TaskService& tasks, SubmitPackageImportPlan plan, SubmitPackageImport submit);
 Json::Value project_package_import_plan(const Json::Value& value);
 Json::Value project_package_import(const Json::Value& value);
+// config::vm_host_access findings (at most 64) as browser rows {kind, option, value[, rootAccess]}.
+// Throws invalid_argument for anything else.
+Json::Value project_host_access(const Json::Value& findings);
 }

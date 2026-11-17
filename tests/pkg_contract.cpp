@@ -16,6 +16,7 @@
 #include "runtime/child.h"
 #include "vm/qemu_command.h"
 #include "store/network_config.h"
+#include "store/vm_config.h"
 #include "common/identity.h"
 #include "common/wire.h"
 #include <cstring>
@@ -371,7 +372,7 @@ std::vector<Entry> read_path(const std::string& path) {
     FileSource in(path);
     return read_package(in);
 }
-void joint_import(const std::string& fault, bool checked = false) {
+void joint_import(const std::string& fault, bool checked = false, bool accept_host_access = false) {
     using namespace std::chrono_literals;
     Temporary dir;
     const CallContext caller{"package-owner", true, true, true};
@@ -400,6 +401,10 @@ void joint_import(const std::string& fault, bool checked = false) {
     auto manifest = fixture_manifest();
     manifest.vm["name"] = "joint-import";
     manifest.vm["networks"] = Json::Value(Json::arrayValue);
+    // Host access a package must not carry into an import unless the request accepts it.
+    manifest.vm["shared_dirs"] = wire::parse(R"([{"path":"/","tag":"host","root_access":true}])");
+    manifest.vm["extra_options"] = wire::parse(R"(["--evil"])");
+    manifest.vm["boot"] = wire::parse(R"({"protocol":"uefi","uefi":{"vars":"/dev/block/by-name/userdata"}})");
     manifest.disks.clear(); manifest.boots.clear(); manifest.networks.clear();
     if (checked) {
         auto network = wire::parse(R"({"schema":2,"name":"imported","bridge_name":"brimport","bridge_type":"gvisor","uplink_mode":"l3","pkg_network_ref":"net0","l3":{"vlans":[{"vlan_id":0,"ipv4":{"cidr":"10.40.0.1/24","dhcp":{"enabled":true}}}]}})");
@@ -422,6 +427,7 @@ void joint_import(const std::string& fault, bool checked = false) {
     PkgService packages(context);
     Json::Value request;
     request["src_path"] = spec.dest; request["target_dir"] = dir.at("output");
+    if (accept_host_access) request["accept_host_access"] = true;
     auto await_task = [&](const Json::Value& response) {
         const TaskRef ref{response["epoch"].asString(), response["task_id"].asString()};
         auto view = tasks.get(caller, ref);
@@ -439,6 +445,10 @@ void joint_import(const std::string& fault, bool checked = false) {
         check(preview.state == TaskState::succeeded && preview.result["networks"].size() == 1 &&
               preview.result["networks"][0]["create_allowed"].asBool() && !exists(dir.at("output")),
               "preview reads metadata without extracting or registering");
+        const auto& listed = preview.result["host_access"];
+        check(preview.result["host_access_count"].asUInt() == 3 && listed.size() == 3 &&
+              listed[0]["kind"] == "shared_dir" && listed[0]["root_access"].asBool() && listed[1]["value"] == "--evil" &&
+              listed[2]["kind"] == "boot_file" && listed[2]["option"] == "boot.uefi.vars", "preview lists the package's host access");
         if (fault.empty()) {
             auto bad = request;
             bad["network_plan"][0]["action"] = "unknown";
@@ -494,6 +504,18 @@ void joint_import(const std::string& fault, bool checked = false) {
             const auto& nic = vm_view->document["vms"][0]["networks"][0];
             check(nic["network_id"] == networks[0]["id"] && nic["dhcp4_lease"]["enabled"].asBool(),
                   "new network and static lease are prepared before joint registration");
+        }
+    }
+    if (fault.empty()) {
+        const auto& imported = vm_view->document["vms"][0];
+        check(task.result["host_access_count"].asUInt() == 3 && task.result["host_access_accepted"].asBool() == accept_host_access,
+              "import receipt reports the package's host access and the decision");
+        if (accept_host_access) {
+            check(config::vm_host_access(imported).size() == 2 && imported["boot"]["uefi"]["vars"] == "/dev/block/by-name/userdata",
+                  "accepted host access is imported as packaged");
+        } else {
+            check(config::vm_host_access(imported).empty() && !imported.isMember("shared_dirs") && !imported.isMember("extra_options") &&
+                  !imported["boot"]["uefi"].isMember("vars"), "host access is removed unless accepted");
         }
     }
     check(disk_view->document["extension"] == disk_document["extension"], "disk root extension retained");
@@ -2493,6 +2515,7 @@ int main(int argc, char** argv) {
         {"joint import retains decided files", [] { joint_import("participant_synced"); }},
         {"joint import recovers removed decision", [] { joint_import("decision_removed"); }},
         {"checked import registers three domains", [] { joint_import("", true); }},
+        {"checked import keeps accepted host access", [] { joint_import("", true, true); }},
         {"checked import rejects before joint decision", [] { joint_import("before_decision", true); }},
         {"checked import recovers joint decision", [] { joint_import("participant_synced", true); }},
         {"import rejects stale planning revision", [] { persistent_import("conflict"); }},

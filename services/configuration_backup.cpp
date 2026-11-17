@@ -20,7 +20,12 @@ void access(const CallContext& caller) {
 struct Prepared {
     Json::Value vms, disks, networks{Json::arrayValue}, summary;
     bool has_vms = false, has_disks = false, has_networks = false;
+    // Backup VMs whose configuration reaches the host (config::vm_host_access).
+    Json::Value host_access{Json::arrayValue};
+    Json::UInt host_access_vms = 0;
 };
+// What a preview lists: enough to decide, bounded for a hostile backup.
+constexpr Json::ArrayIndex host_access_vms_listed = 32, host_access_findings_listed = 16;
 struct Exported {
     std::string bytes;
     std::shared_ptr<std::atomic<bool>> slot;
@@ -54,7 +59,10 @@ void bounded(const Json::Value& document, size_t maximum) {
     try { config::encode_json(document, maximum); }
     catch (const std::exception&) { throw ServiceError(ErrorCode::resource_exhausted, "Merged backup exceeds configuration storage limit"); }
 }
-Prepared prepare(std::string_view bytes, const ConfigurationService::Snapshot& snapshot) {
+// A backup is untrusted input and VMs run as root: VM options that reach the host (shared host
+// directories, environment, raw VMM arguments, host serial paths) are restored only when
+// accept_host_access is set; otherwise they are removed, also from a VM the backup replaces.
+Prepared prepare(std::string_view bytes, const ConfigurationService::Snapshot& snapshot, bool accept_host_access) {
     if (bytes.empty() || bytes.size() > ConfigUploads::max_backup_bytes)
         throw ServiceError(ErrorCode::invalid_argument, "Invalid backup size");
     Json::Value input;
@@ -102,6 +110,23 @@ Prepared prepare(std::string_view bytes, const ConfigurationService::Snapshot& s
                     operation["expected"] = rows[found->second];
                 } else operation["expected"] = Json::Value();
                 operation["config"] = row; result.networks.append(std::move(operation));
+            }
+            if (std::string_view(category) == "vms") {
+                const auto findings = config::vm_host_access(row);
+                if (!findings.empty()) {
+                    if (result.host_access.size() < host_access_vms_listed) {
+                        Json::Value entry;
+                        entry["id"] = id; entry["name"] = config::member(row, "name");
+                        entry["replaces"] = found != indices.end();
+                        entry["host_access"] = Json::Value(Json::arrayValue);
+                        for (Json::ArrayIndex i = 0; i < findings.size() && i < host_access_findings_listed; ++i)
+                            entry["host_access"].append(findings[i]);
+                        entry["host_access_count"] = findings.size();
+                        result.host_access.append(std::move(entry));
+                    }
+                    ++result.host_access_vms;
+                    if (!accept_host_access) row = config::strip_vm_host_access(std::move(row));
+                }
             }
             if (found == indices.end()) { rows.append(std::move(row)); ++added; }
             else { rows[found->second] = std::move(row); ++replaced; }
@@ -164,11 +189,14 @@ Json::Value ConfigurationBackup::preview(const CallContext& caller, std::string_
     access(caller);
     std::lock_guard work(import_mutex_);
     const auto snapshot = configuration_.snapshot(caller);
-    auto prepared = prepare(bytes, snapshot);
+    auto prepared = prepare(bytes, snapshot, false);
     Json::Value result; result["revisions"] = revisions(snapshot); result["categories"] = std::move(prepared.summary);
+    result["host_access"] = std::move(prepared.host_access);
+    result["host_access_vms"] = prepared.host_access_vms;
     return result;
 }
-Json::Value ConfigurationBackup::commit(const CallContext& caller, std::string_view bytes, const Json::Value& preview) {
+Json::Value ConfigurationBackup::commit(const CallContext& caller, std::string_view bytes, const Json::Value& preview,
+        bool accept_host_access) {
     access(caller);
     std::lock_guard work(import_mutex_);
     Json::Value receipt; receipt["completed"] = Json::Value(Json::arrayValue); receipt["recoveryRequired"] = false;
@@ -177,7 +205,7 @@ Json::Value ConfigurationBackup::commit(const CallContext& caller, std::string_v
         const auto snapshot = configuration_.snapshot(caller);
         if (preview["revisions"] != revisions(snapshot))
             throw ServiceError(ErrorCode::conflict, "Configuration changed; upload and preview the backup again");
-        auto prepared = prepare(bytes, snapshot);
+        auto prepared = prepare(bytes, snapshot, accept_host_access);
         if (prepared.summary != preview["categories"])
             throw ServiceError(ErrorCode::conflict, "Backup preview does not match uploaded bytes");
         if (prepared.has_networks) {

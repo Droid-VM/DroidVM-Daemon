@@ -674,6 +674,53 @@ void strict_base64_chunks() {
     try { wire::decode_base64("Zm9v", 2); } catch (const std::length_error&) { bounded = true; }
     check(bounded, "base64 decoded output respects budget");
 }
+void host_access_findings_and_strip() {
+    auto vm = config::migrate_vm(wire::parse(R"({"id":"vm","name":"Untrusted","backend":"crosvm",
+        "shared_dirs":[{"path":"/","tag":"host","root_access":true},{"path":"/sdcard","tag":"media"},{"path":"","tag":"inert"}],
+        "environment_variables":["LD_PRELOAD=/sdcard/evil.so","not-an-assignment"],
+        "extra_options":["--evil",7],
+        "serial_ports":[{"hardware":"serial","num":2,"backend":"file","path":"/data/system/evil"},
+            {"hardware":"serial","num":3,"backend":"pty","path":"/dev/evil-link"},
+            {"hardware":"serial","num":4,"backend":"unix_stream","path":""}],
+        "boot":{"protocol":"uefi","uefi":{"firmware":"/package/firmware.fd","vars":"/dev/block/by-name/userdata"},
+            "linux":{"kernel":"/data/data/app/usr/share/droidvm/vmlinuz","initrd":"\u0001bad\u007f"}},
+        "disks":[{"path":"/images/root.img"}]})"));
+    const auto trusted = [](const std::string& path) {
+        return path == "/package/firmware.fd" || path == "/data/data/app/usr/share/droidvm/vmlinuz";
+    };
+    const auto findings = config::vm_host_access(vm, trusted);
+    std::vector<std::string> seen;
+    for (const auto& finding : findings) seen.push_back(finding["kind"].asString() + " " + finding["option"].asString() + " " + finding["value"].asString());
+    const std::vector<std::string> expected{
+        "shared_dir shared_dirs[0] / (tag host)", "shared_dir shared_dirs[1] /sdcard (tag media)",
+        "environment_variable environment_variables[0] LD_PRELOAD=/sdcard/evil.so",
+        "extra_option extra_options[0] --evil", "extra_option extra_options[1] (not a string)",
+        "serial_port serial_ports[0] FILE /data/system/evil", "serial_port serial_ports[1] PTY /dev/evil-link",
+        "boot_file boot.uefi.vars /dev/block/by-name/userdata", "boot_file boot.linux.initrd ?bad?"};
+    check(seen == expected, "every option reaching the host is reported, inert entries are not");
+    check(findings[0]["root_access"] == true && findings[1]["root_access"] == false && !findings[2].isMember("root_access"),
+        "crosvm shared directories report root access as configured");
+    auto qemu = vm; qemu["backend"] = "qemu";
+    check(config::vm_host_access(qemu)[1]["root_access"] == true, "QEMU exports every shared directory as root");
+    check(config::vm_host_access(vm).size() == expected.size() - 2, "boot files are inspected only with a trust predicate");
+    const auto stripped = config::strip_vm_host_access(vm, trusted);
+    check(config::vm_host_access(stripped, trusted).empty(), "stripping removes every reported option");
+    check(!stripped.isMember("shared_dirs") && !stripped.isMember("environment_variables") && !stripped.isMember("extra_options"),
+        "host directories, environment and raw arguments are removed");
+    check(stripped["serial_ports"][0]["backend"] == "sink" && !stripped["serial_ports"][0].isMember("path") &&
+        stripped["serial_ports"][1]["backend"] == "pty" && !stripped["serial_ports"][1].isMember("path") &&
+        stripped["serial_ports"][2] == vm["serial_ports"][2], "host serial paths are dropped, other ports kept");
+    check(stripped["boot"]["uefi"]["firmware"] == "/package/firmware.fd" && !stripped["boot"]["uefi"].isMember("vars") &&
+        stripped["boot"]["linux"]["kernel"] == vm["boot"]["linux"]["kernel"] && !stripped["boot"]["linux"].isMember("initrd") &&
+        stripped["disks"] == vm["disks"] && stripped["name"] == "Untrusted", "trusted boot files, disks and the rest are kept");
+    const auto clean = config::migrate_vm(wire::parse(R"({"id":"clean","name":"Clean","shared_dirs":[],"extra_options":null,
+        "environment_variables":["no assignment"],"serial_ports":[{"hardware":"serial","num":1,"backend":"pty"}]})"));
+    check(config::vm_host_access(clean, trusted).empty() && config::strip_vm_host_access(clean, trusted) == clean,
+        "a configuration without host access is left unchanged");
+    Json::Value long_value(Json::objectValue); long_value["extra_options"].append(std::string(2000, 'x'));
+    const auto bounded_text = config::vm_host_access(long_value)[0]["value"].asString();
+    check(bounded_text.size() == 515 && bounded_text.ends_with("..."), "finding text is bounded");
+}
 }
 int main(int argc, char** argv) {
     if (argc == 4 && std::string_view(argv[1]) == "--ownership") {
@@ -701,5 +748,6 @@ int main(int argc, char** argv) {
         {"usb_rules_staging", usb_rules_staging},
         {"network_upload_full_capacity_conflict", network_upload_full_capacity_and_conflict},
         {"network_upload_inflight_reservation", network_upload_inflight_reservation},
-        {"network_delete_full_capacity_shared_staging", network_delete_staging}});
+        {"network_delete_full_capacity_shared_staging", network_delete_staging},
+        {"host_access_findings_strip", host_access_findings_and_strip}});
 }

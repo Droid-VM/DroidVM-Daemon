@@ -266,14 +266,10 @@ void ExportTask::verify_export_destinations() const {
     if (volume_size_ > 0) for (int i = 1; i <= volume_max_count; ++i) verify(volume_name(dest_, i));
 }
 void ExportTask::collect_boots() {
-    const auto share = dirname(vm::edk2_firmware());
-    const std::set<std::string> builtins{vm::builtin_kernel(), vm::builtin_initrd(), vm::edk2_firmware(), share + "/edk2-qemu.fd",
-        "/apex/com.android.virt/etc/fs/microdroid_kernel", "/apex/com.android.virt/etc/microdroid_initrd_normal.img",
-        "/apex/com.android.virt/etc/microdroid_initrd_debuggable.img"};
     std::set<std::string> seen;
     auto add = [&](const std::string& path, const char* kind) {
         if (checked_ && !path.empty()) protected_paths_.insert(canonical_path(path));
-        if (path.empty() || builtins.contains(path) || !is_file(path)) return;
+        if (path.empty() || builtin_boot_file(path) || !is_file(path)) return;
         BootFile file;
         file.path = path;
         file.kind = kind;
@@ -480,6 +476,9 @@ private:
     bool registration_uncertain_ = false;
     Json::Value confirmed_;
     CallContext caller_;
+    // Host access found in the packaged configuration, removed unless the request accepts it.
+    bool accept_host_access_ = false;
+    Json::Value host_access_{Json::arrayValue};
     std::shared_ptr<const void> source_pin_;
     std::unique_ptr<ImportSource> input_;
     std::optional<NetworkConfigService::Snapshot> network_snapshot_;
@@ -517,6 +516,7 @@ ImportTask::ImportTask(const PkgContext& context, std::shared_ptr<std::atomic<bo
     target_ = opt_string(request, "target_dir", "");
     if (target_.empty() || target_.front() != '/') throw std::invalid_argument("missing target_dir");
     target_ = java_path(target_);
+    accept_host_access_ = request["accept_host_access"].isBool() && request["accept_host_access"].asBool();
     if (confirmed_.isNull()) plan_ = parse_network_plan(request.isMember("network_plan") ? request["network_plan"] : Json::Value());
     else confirmed_["decisions"] = request["network_plan"];
     // No plan: "skip" attaches nothing, anything else recreates every network.
@@ -634,11 +634,17 @@ TaskCompletion ImportTask::run(TaskControl& control) {
         auto& boots = data["boots"] = Json::Value(Json::arrayValue);
         for (const auto index : boots_) boots.append(manifest_.boots[index].json());
         data["networks"] = std::move(networks);
+        // What the package asked for beyond its own files: removed unless accepted.
+        data["host_access"] = listed_host_access(host_access_);
+        data["host_access_count"] = host_access_.size();
+        data["host_access_accepted"] = accept_host_access_;
         emit(data, "done");
         Json::Value result = input_ ? receipt(true) : Json::Value();
         result["vm_id"] = id;
         result["done"] = total_;
         result["total"] = total_;
+        result["host_access_count"] = host_access_.size();
+        result["host_access_accepted"] = accept_host_access_;
         return TaskCompletion::success(std::move(result));
     } catch (const std::exception& error) {
         if (!confirmed_.isNull()) if (const auto* service = dynamic_cast<const ServiceError*>(&error)) failure_code = service->code();
@@ -701,6 +707,17 @@ void ImportTask::unpack() {
     owned_directory_->verify();
     remap_disks();
     remap_boots();
+    // A package is untrusted input and the VM runs as root. Options that reach the host
+    // (shared host directories, environment, raw VMM arguments, host serial paths, boot files
+    // that neither came with the package nor with the app) stay only when the request accepts
+    // them; the preview lists the same findings (package_host_access).
+    const auto trusted = [this](const std::string& path) {
+        return builtin_boot_file(path) || std::any_of(boots_.begin(), boots_.end(), [&](size_t index) {
+            return manifest_.boots[index].target == path;
+        });
+    };
+    host_access_ = config::vm_host_access(vm_, trusted);
+    if (!accept_host_access_) vm_ = config::strip_vm_host_access(std::move(vm_), trusted);
 }
 void ImportTask::extract(PackageInput& input) {
     manifest_ = input.manifest;
@@ -1167,6 +1184,9 @@ Json::Value PkgService::vm_import(const CallContext& caller, const Json::Value& 
     require_package_access(caller);
     if (opt_string(request, "src_path", "").empty()) throw RequestError("missing src_path");
     if (opt_string(request, "target_dir", "").empty()) throw RequestError("missing target_dir");
+    // Optional; without it the package's host access options are removed on import.
+    if (request.isMember("accept_host_access") && !request["accept_host_access"].isBool())
+        throw RequestError("invalid accept_host_access");
     auto task = std::make_shared<ImportTask>(context_, stopping_, request, Json::Value(), caller);
     const auto ref = launch(caller, "vm_import", [task](TaskControl& control) { return task->run(control); },
                            [task](const TaskRef& ref) { task->cancelled(ref); });
@@ -1219,7 +1239,9 @@ Json::Value PkgService::vm_import_checked(const CallContext& caller, const Json:
     auto invalid = [] { throw ServiceError(ErrorCode::invalid_argument, "Invalid package import request"); };
     if (!request.isObject() || !request["target_dir"].isString() || !request["network_plan"].isArray() ||
             request["network_plan"].size() > 1024) invalid();
-    for (const auto& key : request.getMemberNames()) if (key != "target_dir" && key != "network_plan") invalid();
+    for (const auto& key : request.getMemberNames())
+        if (key != "target_dir" && key != "network_plan" && key != "accept_host_access") invalid();
+    if (request.isMember("accept_host_access") && !request["accept_host_access"].isBool()) invalid();
     const auto target = request["target_dir"].asString();
     if (target.empty() || target.front() != '/' || target.size() > 4096 || target.find('\0') != std::string::npos) invalid();
     for (const auto* id : {&plan_request_id, &request_id}) if (id->empty() || id->size() > 128) invalid();

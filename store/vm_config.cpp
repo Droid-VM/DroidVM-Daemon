@@ -6,6 +6,7 @@
 #include "network_config.h"
 #include "build_metadata.h"
 #include <unicode/ustring.h>
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <map>
@@ -251,5 +252,115 @@ Json::Value vm_streams(const Json::Value& config) {
         if (seen.insert(name).second) result.append(name);
     }
     return result;
+}
+namespace {
+// Display text for a host access finding: valid UTF-8 without control characters, bounded.
+std::string display(const std::string& text) {
+    constexpr size_t limit = 512;
+    std::string result;
+    size_t i = 0;
+    while (i < text.size() && result.size() < limit) {
+        const auto lead = static_cast<unsigned char>(text[i]);
+        const size_t length = lead < 0x80 ? 1 : (lead & 0xe0) == 0xc0 ? 2 : (lead & 0xf0) == 0xe0 ? 3 : (lead & 0xf8) == 0xf0 ? 4 : 0;
+        bool valid = length != 0 && length <= text.size() - i && (length > 1 || (lead >= 0x20 && lead != 0x7f));
+        for (size_t j = 1; valid && j < length; ++j) valid = (static_cast<unsigned char>(text[i + j]) & 0xc0) == 0x80;
+        if (!valid) { result += '?'; ++i; continue; }
+        result.append(text, i, length);
+        i += length;
+    }
+    if (i < text.size()) result += "...";
+    return result;
+}
+Json::Value finding(const char* kind, const std::string& option, const std::string& value) {
+    Json::Value row(Json::objectValue);
+    row["kind"] = kind; row["option"] = display(option); row["value"] = display(value);
+    return row;
+}
+// The VM backends accept both arrays and objects for these lists.
+template<class Visit> void entries(const Json::Value& value, const std::string& key, Visit visit) {
+    if (value.isArray()) {
+        for (Json::ArrayIndex i = 0; i < value.size(); ++i) visit(key + "[" + std::to_string(i) + "]", value[i]);
+    } else if (value.isObject()) {
+        for (const auto& name : value.getMemberNames()) visit(key + "." + name, value[name]);
+    }
+}
+// Exactly the entries crosvm and QEMU export.
+bool exported_dir(const Json::Value& dir) { return !string(dir, "path").empty() && !string(dir, "tag").empty(); }
+// A superset of the entries the VM process environment receives.
+bool environment_entry(const Json::Value& entry) { return entry.isString() && entry.asString().find('=') != std::string::npos; }
+bool host_serial_port(const Json::Value& port) {
+    const auto backend = java_enum(port, "backend", "SINK", serial_backends);
+    return (backend == "FILE" || backend == "UNIX" || backend == "UNIX_STREAM" || backend == "PTY") && !string(port, "path").empty();
+}
+bool extra_arguments(const Json::Value& extra) { return (extra.isArray() || extra.isObject()) ? !extra.empty() : !extra.isNull(); }
+struct BootFile { const char* section; const char* key; };
+constexpr BootFile boot_files[] = {{"uefi", "firmware"}, {"uefi", "vars"}, {"linux", "kernel"}, {"linux", "initrd"}};
+}
+Json::Value vm_host_access(const Json::Value& vm, const TrustedPath& trusted_boot_file) {
+    Json::Value result(Json::arrayValue);
+    // QEMU exports a directory as its own (root) user; crosvm maps it to the app unless root_access.
+    const bool qemu = java_enum(vm, "backend", "CROSVM", {"CROSVM", "QEMU"}) == "QEMU";
+    entries(member(vm, "shared_dirs"), "shared_dirs", [&](const std::string& option, const Json::Value& dir) {
+        if (!exported_dir(dir)) return;
+        auto row = finding("shared_dir", option, string(dir, "path") + " (tag " + string(dir, "tag") + ")");
+        row["root_access"] = qemu || boolean(dir, "root_access", false);
+        result.append(std::move(row));
+    });
+    const auto& environment = member(vm, "environment_variables");
+    if (environment.isArray()) for (Json::ArrayIndex i = 0; i < environment.size(); ++i) {
+        if (environment_entry(environment[i]))
+            result.append(finding("environment_variable", "environment_variables[" + std::to_string(i) + "]", environment[i].asString()));
+    }
+    const auto& extra = member(vm, "extra_options");
+    if (extra.isArray() || extra.isObject()) {
+        entries(extra, "extra_options", [&](const std::string& option, const Json::Value& argument) {
+            result.append(finding("extra_option", option, argument.isString() ? argument.asString() : "(not a string)"));
+        });
+    } else if (!extra.isNull()) result.append(finding("extra_option", "extra_options", "(invalid)"));
+    const auto& ports = member(vm, "serial_ports");
+    if (ports.isArray()) for (Json::ArrayIndex i = 0; i < ports.size(); ++i) {
+        if (host_serial_port(ports[i]))
+            result.append(finding("serial_port", "serial_ports[" + std::to_string(i) + "]",
+                java_enum(ports[i], "backend", "SINK", serial_backends) + " " + string(ports[i], "path")));
+    }
+    if (trusted_boot_file) {
+        const auto& boot = member(vm, "boot");
+        for (const auto& file : boot_files) {
+            const auto path = string(member(boot, file.section), file.key);
+            if (!path.empty() && !trusted_boot_file(path))
+                result.append(finding("boot_file", std::string("boot.") + file.section + "." + file.key, path));
+        }
+    }
+    return result;
+}
+Json::Value strip_vm_host_access(Json::Value vm, const TrustedPath& trusted_boot_file) {
+    if (!vm.isObject()) return vm;
+    // Change only what vm_host_access reports, so a configuration without findings stays identical.
+    bool exported = false;
+    entries(member(vm, "shared_dirs"), "", [&](const std::string&, const Json::Value& dir) { exported = exported || exported_dir(dir); });
+    if (exported) vm.removeMember("shared_dirs");
+    bool assignments = false;
+    if (member(vm, "environment_variables").isArray())
+        for (const auto& entry : member(vm, "environment_variables")) assignments = assignments || environment_entry(entry);
+    if (assignments) vm.removeMember("environment_variables");
+    if (extra_arguments(member(vm, "extra_options"))) vm.removeMember("extra_options");
+    if (member(vm, "serial_ports").isArray()) {
+        for (auto& port : vm["serial_ports"]) {
+            if (!host_serial_port(port)) continue;
+            // A PTY without a path is allocated by the VMM; the other backends become a sink.
+            if (java_enum(port, "backend", "SINK", serial_backends) != "PTY") port["backend"] = "sink";
+            port.removeMember("path");
+        }
+    }
+    if (trusted_boot_file && member(vm, "boot").isObject()) {
+        auto& boot = vm["boot"];
+        for (const auto& file : boot_files) {
+            if (!member(boot, file.section).isObject()) continue;
+            auto& section = boot[file.section];
+            const auto path = string(section, file.key);
+            if (!path.empty() && !trusted_boot_file(path)) section.removeMember(file.key);
+        }
+    }
+    return vm;
 }
 }

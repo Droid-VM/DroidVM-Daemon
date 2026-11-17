@@ -42,7 +42,8 @@ Json::Value ConfigUploads::preview_backup(const CallContext& caller, const std::
         std::lock_guard lock(mutex_); upload->committing = false; throw;
     }
 }
-Json::Value ConfigUploads::commit_backup(const CallContext& caller, const std::string& id, const std::string& preview_token) {
+Json::Value ConfigUploads::commit_backup(const CallContext& caller, const std::string& id, const std::string& preview_token,
+        bool accept_host_access) {
     access(caller);
     std::shared_ptr<Upload> upload;
     {
@@ -53,7 +54,7 @@ Json::Value ConfigUploads::commit_backup(const CallContext& caller, const std::s
         upload->committing = true;
     }
     try {
-        auto result = backup_commit_(caller, {upload->data.data(), upload->data.size()}, upload->preview);
+        auto result = backup_commit_(caller, {upload->data.data(), upload->data.size()}, upload->preview, accept_host_access);
         upload.reset(); finish(id); return result;
     } catch (...) { upload.reset(); finish(id); throw; }
 }

@@ -22,7 +22,8 @@ public:
     using ReadUsbRules = std::function<Json::Value(const CallContext&)>;
     using ReplaceUsbRules = std::function<Json::Value(const CallContext&, const std::string&, const Json::Value&)>;
     using PreviewBackup = std::function<Json::Value(const CallContext&, std::string_view)>;
-    using CommitBackup = std::function<Json::Value(const CallContext&, std::string_view, const Json::Value&)>;
+    // Bytes, the confirmed preview, and whether the user accepted the host access it listed.
+    using CommitBackup = std::function<Json::Value(const CallContext&, std::string_view, const Json::Value&, bool)>;
     static constexpr size_t max_backup_bytes = 31u << 20;
     static constexpr size_t max_usb_rules_bytes = config::JsonFile::max_bytes;
     static constexpr size_t max_vm_disk_bytes = VmConfigService::max_bytes + DiskConfigService::max_bytes + 1024;
@@ -58,7 +59,8 @@ public:
     std::string begin_backup(const CallContext& caller, size_t bytes);
     size_t append_backup(const CallContext& caller, const std::string& id, size_t offset, std::string_view bytes);
     Json::Value preview_backup(const CallContext& caller, const std::string& id);
-    Json::Value commit_backup(const CallContext& caller, const std::string& id, const std::string& preview_token);
+    Json::Value commit_backup(const CallContext& caller, const std::string& id, const std::string& preview_token,
+                              bool accept_host_access = false);
     void abort_backup(const CallContext& caller, const std::string& id);
     std::string begin_usb_rules(const CallContext& caller, const std::string& revision, size_t bytes);
     size_t append_usb_rules(const CallContext& caller, const std::string& id, size_t offset, std::string_view bytes);

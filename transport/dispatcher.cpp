@@ -999,6 +999,8 @@ Json::Value RequestDispatcher::execute(ClientSession& session, const std::string
                 result["commands"].append("vm_export");
                 result["commands"].append("vm_import");
                 result["vm_packages"] = true;
+                // vm_import removes a package's host access options unless accept_host_access is true.
+                result["vm_import_host_access"] = "strip-unless-accepted";
             }
             if (display_attach_) {
                 result["commands"].append("display_attach");

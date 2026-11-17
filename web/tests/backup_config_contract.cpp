@@ -20,6 +20,7 @@ void contract() {
     const CallContext local{"local-admin", true, true, true};
     const auto grant = sessions.exchange(sessions.issue_pairing(local).token);
     size_t appends = 0, commits = 0, opens = 0, reads = 0;
+    bool accepted_host_access = false;
     BackupConfigBindings bindings;
     bindings.begin = [](const CallContext&, size_t bytes) { require(bytes == 3); return "upload"; };
     bindings.append = [&](const CallContext&, const std::string& id, size_t offset, std::string_view bytes) {
@@ -27,10 +28,10 @@ void contract() {
     };
     bindings.preview = [](const CallContext&, const std::string& id) {
         require(id == "upload");
-        return wire::parse(R"({"previewToken":"proof","revisions":{"vms":"v1","disks":"d1","networks":"n1"},"categories":{"vms":{"present":true,"count":2,"added":1,"replaced":1},"disks":{"present":false,"count":0,"added":0,"replaced":0},"networks":{"present":true,"count":1,"added":1,"replaced":0}},"private":"PRIVATE"})");
+        return wire::parse(R"({"previewToken":"proof","revisions":{"vms":"v1","disks":"d1","networks":"n1"},"categories":{"vms":{"present":true,"count":2,"added":1,"replaced":1},"disks":{"present":false,"count":0,"added":0,"replaced":0},"networks":{"present":true,"count":1,"added":1,"replaced":0}},"host_access":[{"id":"vm-1","name":"Router","replaces":true,"host_access":[{"kind":"shared_dir","option":"shared_dirs[0]","value":"/ (tag host)","root_access":true},{"kind":"extra_option","option":"extra_options[0]","value":"--evil"}],"host_access_count":3,"private":"PRIVATE"}],"host_access_vms":1,"private":"PRIVATE"})");
     };
-    bindings.commit = [&](const CallContext&, const std::string& id, const std::string& token) {
-        require(id == "upload" && token == "proof"); ++commits;
+    bindings.commit = [&](const CallContext&, const std::string& id, const std::string& token, bool accept_host_access) {
+        require(id == "upload" && token == "proof"); ++commits; accepted_host_access = accept_host_access;
         return wire::parse(R"({"completed":["networks"],"failedStage":"vm_disks","uncertainStage":"vm_disks","recoveryRequired":true,"error":{"code":"COMMIT_UNCERTAIN","message":"PRIVATE"},"rawDocument":"PRIVATE"})");
     };
     bindings.abort = [](const CallContext&, const std::string&) {};
@@ -67,20 +68,37 @@ void contract() {
     require(api.handle(post("append", wire::parse(R"({"uploadId":"upload","offset":"0","data":"YWJj"})"))).status == 400);
     auto preview = api.handle(post("preview", wire::parse(R"({"uploadId":"upload"})")));
     require(preview.status == 200 && preview.body.find("PRIVATE") == std::string::npos);
+    // VMs whose options reach the host are listed for the decision.
+    const auto reviewed = wire::parse(preview.body);
+    require(reviewed["hostAccessVmCount"] == 1 && reviewed["hostAccess"].size() == 1);
+    const auto& vm = reviewed["hostAccess"][0];
+    require(vm["vmId"] == "vm-1" && vm["name"] == "Router" && vm["replaces"] == true && vm["findingCount"] == 3 && vm.size() == 5);
+    require(vm["findings"].size() == 2 && vm["findings"][0]["kind"] == "shared_dir" && vm["findings"][0]["rootAccess"] == true &&
+        vm["findings"][0]["value"] == "/ (tag host)" && !vm["findings"][1].isMember("rootAccess") && vm["findings"][1]["value"] == "--evil");
+    auto wait = [&](const char* request_id) {
+        Json::Value status; status["requestId"] = request_id;
+        Json::Value task;
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        do {
+            task = wire::parse(api.handle(post("status", status)).body)["task"];
+            if (task["state"] == "failed") break;
+            std::this_thread::sleep_for(1ms);
+        } while (std::chrono::steady_clock::now() < deadline);
+        return task;
+    };
     const auto commit = post("commit", wire::parse(R"({"uploadId":"upload","previewToken":"proof","requestId":"commit"})"));
     require(api.handle(commit).status == 202);
-    Json::Value task;
-    const auto deadline = std::chrono::steady_clock::now() + 5s;
-    do {
-        task = wire::parse(api.handle(post("status", wire::parse(R"({"requestId":"commit"})"))).body)["task"];
-        if (task["state"] == "failed") break;
-        std::this_thread::sleep_for(1ms);
-    } while (std::chrono::steady_clock::now() < deadline);
+    const auto task = wait("commit");
     require(task["state"] == "failed" && task["errorCode"] == "COMMIT_UNCERTAIN");
     require(task["configurationBackup"]["completed"][0] == "networks" && task["configurationBackup"]["recoveryRequired"] == true);
     require(wire::stringify(task).find("PRIVATE") == std::string::npos);
-    require(api.handle(commit).status == 202 && commits == 1);
+    require(api.handle(commit).status == 202 && commits == 1 && !accepted_host_access);
     require(api.handle(post("commit", wire::parse(R"({"uploadId":"upload","previewToken":"other","requestId":"commit"})"))).status == 409);
+    // Accepting host access is explicit, part of the request identity, and strictly boolean.
+    require(api.handle(post("commit", wire::parse(R"({"uploadId":"upload","previewToken":"proof","requestId":"commit","acceptHostAccess":true})"))).status == 409);
+    require(api.handle(post("commit", wire::parse(R"({"uploadId":"upload","previewToken":"proof","requestId":"accept","acceptHostAccess":"yes"})"))).status == 400);
+    require(api.handle(post("commit", wire::parse(R"({"uploadId":"upload","previewToken":"proof","requestId":"accept","acceptHostAccess":true})"))).status == 202);
+    require(wait("accept")["state"] == "failed" && commits == 2 && accepted_host_access);
     const auto other = sessions.exchange(sessions.issue_pairing(local).token);
     auto foreign = post("status", wire::parse(R"({"requestId":"commit"})"));
     foreign.headers[1].second = "droidvm-session=" + other.token; foreign.headers[3].second = other.session.csrf;

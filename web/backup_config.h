@@ -9,7 +9,8 @@ struct BackupConfigBindings {
     std::function<std::string(const CallContext&, size_t)> begin;
     std::function<size_t(const CallContext&, const std::string&, size_t, std::string_view)> append;
     std::function<Json::Value(const CallContext&, const std::string&)> preview;
-    std::function<Json::Value(const CallContext&, const std::string&, const std::string&)> commit;
+    // Upload, preview token, and whether the user accepted the host access the preview listed.
+    std::function<Json::Value(const CallContext&, const std::string&, const std::string&, bool)> commit;
     std::function<void(const CallContext&, const std::string&)> abort;
     // Native source reserves bounded retained storage before encoding one fixed
     // three-domain snapshot; the returned reader owns that reservation.

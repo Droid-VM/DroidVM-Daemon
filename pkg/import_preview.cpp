@@ -2,11 +2,14 @@
 #include "import_preview.h"
 #include "services/context.h"
 #include "store/network_config.h"
+#include "store/vm_config.h"
+#include "vm/boot_plan.h"
 #include "common/wire.h"
 #include <algorithm>
 #include <array>
 #include <arpa/inet.h>
 #include <cctype>
+#include <set>
 #include <sys/stat.h>
 
 namespace droidvm::pkg {
@@ -164,6 +167,32 @@ std::unique_ptr<Source> ImportSource::open_logical() {
     verify();
     return volumes_ ? volumes_->open_logical() : std::make_unique<FileSource>(open(master_));
 }
+bool builtin_boot_file(const std::string& path) {
+    const auto& firmware = vm::edk2_firmware();
+    static const std::set<std::string> builtins{vm::builtin_kernel(), vm::builtin_initrd(), firmware, vm::edk2_vars(),
+        firmware.substr(0, firmware.rfind('/')) + "/edk2-qemu.fd",
+        "/apex/com.android.virt/etc/fs/microdroid_kernel", "/apex/com.android.virt/etc/microdroid_initrd_normal.img",
+        "/apex/com.android.virt/etc/microdroid_initrd_debuggable.img"};
+    return builtins.contains(path);
+}
+Json::Value package_host_access(const Manifest& manifest) {
+    auto vm = config::migrate_vm(manifest.vm);
+    // ImportTask::remap_boots points these at the extracted package files.
+    std::set<std::string> supplied;
+    for (const auto& boot : manifest.boots) supplied.insert(boot.kind);
+    if (vm["boot"].isObject()) {
+        auto& boot = vm["boot"];
+        if (supplied.contains("uefi") && boot["uefi"].isObject()) boot["uefi"].removeMember("firmware");
+        if (supplied.contains("kernel") && boot["linux"].isObject()) boot["linux"].removeMember("kernel");
+        if (supplied.contains("initrd") && boot["linux"].isObject()) boot["linux"].removeMember("initrd");
+    }
+    return config::vm_host_access(vm, builtin_boot_file);
+}
+Json::Value listed_host_access(const Json::Value& findings) {
+    Json::Value result(Json::arrayValue);
+    for (Json::ArrayIndex i = 0; i < findings.size() && i < host_access_listed; ++i) result.append(findings[i]);
+    return result;
+}
 bool import_same_kind(const Json::Value& a, const Json::Value& b) { return bridge(a) == bridge(b) && mode(a) == mode(b); }
 std::string import_network_conflict(const Json::Value& network, const Json::Value& existing) {
     for (const auto& other : existing) {
@@ -202,6 +231,11 @@ Json::Value import_preview(const ImportSource& source, const Json::Value& existi
     };
     text("backend", 128); text("notes", 8192);
     count("cpu_count", "cpu_count", 1024); count("memory_mb", "memory_mib", INT32_MAX);
+    // Options that would give the imported VM access to the host. The import removes them
+    // unless the request accepts them, so the user decides with this list in front of them.
+    const auto host_access = package_host_access(manifest);
+    result["host_access"] = listed_host_access(host_access);
+    result["host_access_count"] = host_access.size();
     result["disks"] = Json::Value(Json::arrayValue);
     for (const auto& disk : manifest.disks) {
         Json::Value row;

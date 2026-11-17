@@ -192,7 +192,9 @@ droidvm::web::ConfigurationBackupOperations bind_configuration_backup(droidvm::T
             return uploads->append_backup(caller, id, offset, bytes);
         },
         [uploads](const auto& caller, const auto& id) { return uploads->preview_backup(caller, id); },
-        [uploads](const auto& caller, const auto& id, const auto& token) { return uploads->commit_backup(caller, id, token); },
+        [uploads](const auto& caller, const auto& id, const auto& token, bool accept_host_access) {
+            return uploads->commit_backup(caller, id, token, accept_host_access);
+        },
         [uploads](const auto& caller, const auto& id) { uploads->abort_backup(caller, id); },
         [backups](const auto& caller) {
             const auto bytes = backups->export_file(caller);
@@ -858,8 +860,8 @@ int main(int argc, char** argv) {
                     });
                 dispatcher.config_uploads()->bind_backup(
                     [backups](const auto& caller, std::string_view bytes) { return backups->preview(caller, bytes); },
-                    [backups](const auto& caller, std::string_view bytes, const auto& proof) {
-                        return backups->commit(caller, bytes, proof);
+                    [backups](const auto& caller, std::string_view bytes, const auto& proof, bool accept_host_access) {
+                        return backups->commit(caller, bytes, proof, accept_host_access);
                     });
                 auto terminals = std::make_shared<droidvm::web::VmTerminalSource>(droidvm::web::VmTerminalSource{
                     [&](const droidvm::CallContext& caller, const std::string& id) {

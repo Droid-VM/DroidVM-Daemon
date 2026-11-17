@@ -37,11 +37,31 @@ std::string bytes(const Json::Value& value) {
 void array(const Json::Value& value, Json::ArrayIndex limit) {
     if (!value.isArray() || value.size() > limit) invalid();
 }
+// config::vm_host_access findings, as the browser sees them.
+Json::Value host_access(const Json::Value& findings) {
+    array(findings, 64);
+    Json::Value result(Json::arrayValue);
+    for (const auto& finding : findings) {
+        if (!finding.isObject()) invalid();
+        const auto kind = text(finding["kind"], 32);
+        if (kind != "shared_dir" && kind != "environment_variable" && kind != "extra_option" &&
+            kind != "serial_port" && kind != "boot_file") invalid();
+        if (finding.size() != (kind == "shared_dir" ? 4u : 3u)) invalid();
+        Json::Value row; row["kind"] = kind;
+        row["option"] = text(finding["option"], 1024); row["value"] = text(finding["value"], 1024, true);
+        if (kind == "shared_dir") row["rootAccess"] = flag(finding["root_access"]);
+        result.append(std::move(row));
+    }
+    return result;
+}
 Json::Value native_request(const Json::Value& input) {
     if (!input.isObject() || input.size() != 3 || !input["operation"].isObject()) invalid();
     const auto& operation = input["operation"];
-    if (operation.size() != 3 || !flag(operation["confirmed"])) invalid();
+    // acceptHostAccess (optional, default false) keeps the host access options the plan listed.
+    const bool decided = operation.isMember("acceptHostAccess");
+    if (operation.size() != (decided ? 4u : 3u) || !flag(operation["confirmed"])) invalid();
     Json::Value result; result["target_dir"] = path(operation["targetDirectory"]);
+    result["accept_host_access"] = decided && flag(operation["acceptHostAccess"]);
     array(operation["networks"], 1024);
     result["network_plan"] = Json::Value(Json::arrayValue);
     std::set<std::string> refs;
@@ -83,6 +103,10 @@ Json::Value project_package_import_plan(const Json::Value& value) {
         result["vmRevision"] = id(value["vm_revision"]);
         result["diskRevision"] = id(value["disk_revision"]);
         result["networkRevision"] = id(value["network_revision"]);
+        // Removed on import unless operation.acceptHostAccess is true.
+        result["hostAccess"] = host_access(value["host_access"]);
+        result["hostAccessCount"] = number(value["host_access_count"], 1u << 20);
+        if (result["hostAccessCount"].asUInt() < result["hostAccess"].size()) invalid();
         array(value["disks"], 1024); array(value["boots"], 16); array(value["networks"], 1024);
         result["disks"] = Json::Value(Json::arrayValue);
         for (const auto& disk : value["disks"]) {
@@ -136,9 +160,12 @@ Json::Value project_package_import(const Json::Value& value) {
         if (value.isMember("vm_id")) result["vmId"] = id(value["vm_id"]);
         result["total"] = number(value["total"], 1040);
         result["done"] = number(value["done"], result["total"].asUInt());
+        if (value.isMember("host_access_count")) result["hostAccessCount"] = number(value["host_access_count"], 1u << 20);
+        if (value.isMember("host_access_accepted")) result["hostAccessAccepted"] = flag(value["host_access_accepted"]);
         return result;
     } catch (...) { return {}; }
 }
+Json::Value project_host_access(const Json::Value& findings) { return host_access(findings); }
 PackageImportOperations package_imports(TaskService& tasks, SubmitPackageImportPlan plan, SubmitPackageImport submit) {
     if (!plan || !submit) throw std::invalid_argument("Missing native package import binding");
     auto lookup = [&tasks](std::string kind) {

@@ -29,10 +29,10 @@ TaskView finished(TaskService& tasks, const CallContext& caller, const std::stri
     throw std::runtime_error("Import task did not finish");
 }
 Json::Value plan_result() {
-    return wire::parse(R"({"source_path":"/packages/guest.dvm","vm_name":"Guest","app_version":"1","backend":"QEMU","cpu_count":4,"memory_mib":2048,"notes":"<untrusted>notes</untrusted>","manifest_version":2,"compression":"ZSTD","volume_count":0,"vm_revision":"vms","disk_revision":"disks","network_revision":"networks","disks":[{"name":"root","size_bytes":"1234","attached":true,"readonly":false}],"boots":[{"name":"boot","kind":"kernel","size_bytes":"12"}],"networks":[{"ref":"net0","name":"Imported network","bridge_type":"BRIDGE","uplink_mode":"NONE","create_allowed":false,"conflict_kind":"ipv4","candidates":[{"id":"existing","name":"Existing"}]}],"_confirmation":{"manifest":"SECRET_MANIFEST","source_identity":"SECRET_INODE"}})");
+    return wire::parse(R"({"source_path":"/packages/guest.dvm","vm_name":"Guest","app_version":"1","backend":"QEMU","cpu_count":4,"memory_mib":2048,"notes":"<untrusted>notes</untrusted>","manifest_version":2,"compression":"ZSTD","volume_count":0,"vm_revision":"vms","disk_revision":"disks","network_revision":"networks","disks":[{"name":"root","size_bytes":"1234","attached":true,"readonly":false}],"boots":[{"name":"boot","kind":"kernel","size_bytes":"12"}],"networks":[{"ref":"net0","name":"Imported network","bridge_type":"BRIDGE","uplink_mode":"NONE","create_allowed":false,"conflict_kind":"ipv4","candidates":[{"id":"existing","name":"Existing"}]}],"host_access":[{"kind":"shared_dir","option":"shared_dirs[0]","value":"/ (tag host)","root_access":true},{"kind":"boot_file","option":"boot.uefi.vars","value":"/dev/block/by-name/userdata"}],"host_access_count":3,"_confirmation":{"manifest":"SECRET_MANIFEST","source_identity":"SECRET_INODE"}})");
 }
 Json::Value receipt() {
-    return wire::parse(R"({"registered":true,"registration_uncertain":false,"recovery_required":false,"cleanup_complete":true,"vm_id":"new-vm","total":2,"done":2,"private":"SECRET_RECEIPT"})");
+    return wire::parse(R"({"registered":true,"registration_uncertain":false,"recovery_required":false,"cleanup_complete":true,"vm_id":"new-vm","total":2,"done":2,"host_access_count":3,"host_access_accepted":false,"private":"SECRET_RECEIPT"})");
 }
 Json::Value preview(std::string id) {
     Json::Value value; value["requestId"] = std::move(id); value["source"] = "/packages/guest.dvm.001"; return value;
@@ -76,14 +76,32 @@ void contract() {
     require(view["source"] == "/packages/guest.dvm" && view["vmRevision"] == "vms" && view["disks"][0]["sizeBytes"] == "1234"
         && view["networks"][0]["candidates"][0]["id"] == "existing" && view["memoryMiB"].asUInt() == 2048
         && view["notes"] == "<untrusted>notes</untrusted>" && wire::stringify(plan).find("SECRET_") == std::string::npos);
+    // Options reaching the host, listed so the user can decide before importing.
+    require(view["hostAccessCount"].asUInt() == 3 && view["hostAccess"].size() == 2
+        && view["hostAccess"][0]["kind"] == "shared_dir" && view["hostAccess"][0]["rootAccess"].asBool()
+        && view["hostAccess"][0]["option"] == "shared_dirs[0]" && view["hostAccess"][1]["kind"] == "boot_file"
+        && view["hostAccess"][1]["value"] == "/dev/block/by-name/userdata" && !view["hostAccess"][1].isMember("rootAccess"));
+    for (const auto* field : {"kind", "option", "root_access"}) {
+        auto broken = plan_result();
+        if (std::string_view(field) == "kind") broken["host_access"][0]["kind"] = "unknown";
+        else if (std::string_view(field) == "option") broken["host_access"][0]["option"] = "";
+        else broken["host_access"][0].removeMember("root_access");
+        require(project_package_import_plan(broken).isNull());
+    }
+    auto missing = plan_result(); missing.removeMember("host_access");
+    require(project_package_import_plan(missing).isNull());
+    missing = plan_result(); missing["host_access_count"] = 1;
+    require(project_package_import_plan(missing).isNull());
     rejected(ErrorCode::conflict, [&] { operations.plans.submit(owner, preview("plan")); });
     require(operations.plans.find(other, "plan").isNull());
     rejected(ErrorCode::not_found, [&] { operations.tasks.submit(other, import_request("other-import", "plan")); });
     const auto accepted = operations.tasks.submit(owner, import_request("import", "plan"));
-    require(captured.size() == 2 && captured["target_dir"] == "/imports" && captured["network_plan"][0]["network_id"] == "existing"
-        && !captured.isMember("src_path") && !captured.isMember("manifest"));
+    // Without an explicit decision the native import removes the listed host access.
+    require(captured.size() == 3 && captured["target_dir"] == "/imports" && captured["network_plan"][0]["network_id"] == "existing"
+        && captured["accept_host_access"] == false && !captured.isMember("src_path") && !captured.isMember("manifest"));
     auto imported = finished(tasks, owner, accepted["id"].asString());
     require(task_view(imported)["packageImport"]["registered"].asBool() && wire::stringify(task_view(imported)).find("SECRET_") == std::string::npos);
+    require(task_view(imported)["packageImport"]["hostAccessCount"].asUInt() == 3 && !task_view(imported)["packageImport"]["hostAccessAccepted"].asBool());
     rejected(ErrorCode::conflict, [&] { operations.tasks.find(owner, "plan"); });
     rejected(ErrorCode::conflict, [&] { operations.tasks.submit(owner, import_request("import", "plan")); });
     const auto before = submissions;
@@ -97,7 +115,13 @@ void contract() {
     rejected(ErrorCode::invalid_argument, [&] { operations.tasks.submit(owner, input); });
     input = import_request("bad", "plan"); input["operation"]["targetDirectory"] = "relative";
     rejected(ErrorCode::invalid_argument, [&] { operations.tasks.submit(owner, input); });
+    input = import_request("bad", "plan"); input["operation"]["acceptHostAccess"] = "yes";
+    rejected(ErrorCode::invalid_argument, [&] { operations.tasks.submit(owner, input); });
     require(submissions == before);
+    // Keeping the listed host access takes an explicit acceptHostAccess.
+    input = import_request("accepted-import", "plan"); input["operation"]["acceptHostAccess"] = true;
+    (void)finished(tasks, owner, operations.tasks.submit(owner, input)["id"].asString());
+    require(submissions == before + 1 && captured.size() == 3 && captured["accept_host_access"] == true);
     auto contaminated = done.result; contaminated["disks"][0]["size_bytes"] = "-1";
     require(project_package_import_plan(contaminated).isNull());
     for (const auto state : {TaskState::failed, TaskState::cancelled}) {

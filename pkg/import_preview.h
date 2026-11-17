@@ -30,6 +30,16 @@ private:
     std::optional<VolumeSet> volumes_;
     Fd open(const std::string& path);
 };
+// Boot files that ship with the app (and Microdroid's), referenced by path rather than packaged.
+bool builtin_boot_file(const std::string& path);
+// Host access (config::vm_host_access) the packaged VM configuration carries into an import.
+// Boot files the package supplies replace their configured paths and built-in boot files are
+// trusted; any other boot path counts. An import removes exactly these options unless its
+// request accepts them (accept_host_access).
+Json::Value package_host_access(const Manifest& manifest);
+// The first findings a preview or event lists; the full count is reported beside it.
+inline constexpr Json::ArrayIndex host_access_listed = 64;
+Json::Value listed_host_access(const Json::Value& findings);
 bool import_same_kind(const Json::Value& a, const Json::Value& b);
 std::string import_network_conflict(const Json::Value& network, const Json::Value& existing);
 Json::Value import_preview(const ImportSource& source, const Json::Value& existing_networks);

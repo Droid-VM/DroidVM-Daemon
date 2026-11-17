@@ -6,6 +6,7 @@
 #include "services/configuration.h"
 #include "services/configuration_backup.h"
 #include "store/network_config.h"
+#include "store/vm_config.h"
 #include "store/vm_ownership.h"
 #include "transport/dispatcher.h"
 #include "vm/qemu_command.h"
@@ -675,7 +676,9 @@ void configuration_backup_staging() {
     auto now = ConfigUploads::Clock::now();
     ConfigUploads uploads(&c.service.vms(), &c.service.networks(), [&] { return now; }, {}, c.service.disks());
     uploads.bind_backup([&](const CallContext& caller, std::string_view bytes) { return backup.preview(caller, bytes); },
-        [&](const CallContext& caller, std::string_view bytes, const Json::Value& preview) { return backup.commit(caller, bytes, preview); });
+        [&](const CallContext& caller, std::string_view bytes, const Json::Value& preview, bool accept) {
+            return backup.commit(caller, bytes, preview, accept);
+        });
     auto exported = backup.export_file(admin);
     const auto document = config::parse_json(*exported);
     check(document["version"].asInt() == 1 && document["vms"].size() == 2 && document["disks"].size() == 1 &&
@@ -757,6 +760,53 @@ void configuration_backup_partial_and_uncertain() {
     check(c.service.vms().snapshot(admin)->document["vms"].size() == 1, "normal coordinator redo recovers backup joint commit");
     Json::Value future; future["version"] = 1; network["schema"] = 99; future["networks"].append(network);
     error(ErrorCode::invalid_argument, [&] { backup.preview(admin, config::encode_json(future)); });
+}
+void configuration_backup_host_access() {
+    Fixture fixture; Coordinated c(fixture, {}, true); const auto seeded = seed_vm_disk(c);
+    ConfigurationBackup backup(c.service);
+    // A backup that replaces an existing VM with options reaching the host as root, and adds one.
+    auto row = seeded.baseline.vms->document["vms"][0];
+    Json::Value dir; dir["path"] = "/"; dir["tag"] = "host"; dir["root_access"] = true;
+    row["shared_dirs"].append(dir);
+    row["environment_variables"].append("LD_PRELOAD=/sdcard/evil.so");
+    row["extra_options"].append("--evil");
+    Json::Value serial; serial["hardware"] = "serial"; serial["num"] = 2; serial["backend"] = "file"; serial["path"] = "/data/system/evil";
+    row["serial_ports"].append(serial);
+    auto added = config("added with host access"); added["extra_options"].append("--other");
+    auto clean = config("added without host access");
+    Json::Value input; input["version"] = 1;
+    input["vms"].append(row); input["vms"].append(added); input["vms"].append(clean);
+    const auto bytes = config::encode_json(input);
+    auto stored = [&](const Json::Value& id) {
+        const auto snapshot = c.service.vms().snapshot(admin);
+        for (const auto& vm : snapshot->document["vms"]) if (vm["id"] == id) return Json::Value(vm);
+        throw std::runtime_error("restored VM missing");
+    };
+    auto preview = backup.preview(admin, bytes);
+    check(preview["host_access_vms"].asUInt() == 2 && preview["host_access"].size() == 2, "preview lists every VM with host access");
+    const auto& replaced = preview["host_access"][0];
+    check(replaced["id"] == row["id"] && replaced["name"] == row["name"] && replaced["replaces"].asBool() &&
+        replaced["host_access_count"].asUInt() == 4 && replaced["host_access"].size() == 4 &&
+        replaced["host_access"][0]["kind"] == "shared_dir" && replaced["host_access"][0]["root_access"].asBool() &&
+        replaced["host_access"][1]["kind"] == "environment_variable" && replaced["host_access"][2]["value"] == "--evil" &&
+        replaced["host_access"][3]["value"] == "FILE /data/system/evil", "preview names each option reaching the host");
+    check(preview["host_access"][1]["id"] == added["id"] && !preview["host_access"][1]["replaces"].asBool(), "added VM is not a replacement");
+    // By default the restore keeps the VMs but not those options, also for the VM it replaces.
+    auto receipt = backup.commit(admin, bytes, preview);
+    check(!receipt.isMember("failedStage") && receipt["completed"].size() == 1, "restore without host access commits");
+    auto restored = stored(row["id"]);
+    check(config::vm_host_access(restored).empty() && config::vm_host_access(stored(added["id"])).empty() &&
+        !restored.isMember("shared_dirs") && !restored.isMember("environment_variables") && !restored.isMember("extra_options") &&
+        restored["disks"] == row["disks"] && stored(clean["id"])["name"] == clean["name"], "host access removed, the rest restored");
+    bool sink = false;
+    for (const auto& port : restored["serial_ports"]) sink = sink || (port["num"] == 2 && port["backend"] == "sink" && !port.isMember("path"));
+    check(sink, "a host file serial port becomes a sink");
+    // Explicit acceptance restores them as previewed.
+    preview = backup.preview(admin, bytes);
+    receipt = backup.commit(admin, bytes, preview, true);
+    check(!receipt.isMember("failedStage"), "restore with accepted host access commits");
+    check(config::vm_host_access(stored(row["id"])).size() == 4 && config::vm_host_access(stored(added["id"])).size() == 1,
+        "accepted host access is restored");
 }
 void coordinated_disk_reference_reservation() {
     Fixture fixture; Coordinated c(fixture, {}, true); auto input = seed_vm_disk(c);
@@ -2045,6 +2095,7 @@ int main() {
         {"coordinated_vm_disk_uploads", coordinated_vm_disk_uploads},
         {"configuration_backup_staging", configuration_backup_staging},
         {"configuration_backup_partial_uncertain", configuration_backup_partial_and_uncertain},
+        {"configuration_backup_host_access", configuration_backup_host_access},
         {"coordinated_vm_disk_adapter", coordinated_vm_disk_adapter},
         {"coordinated_historical_disk_references", coordinated_historical_disk_references},
         {"coordinated_disk_start_guard", coordinated_disk_start_guard},

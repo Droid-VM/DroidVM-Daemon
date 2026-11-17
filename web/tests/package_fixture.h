@@ -55,6 +55,9 @@ inline droidvm::web::PackageImportOperations fixture_package_imports(droidvm::Ta
                     "boots":[],"networks":[{"ref":"network-0","name":"包内网络","bridge_type":"linux",
                     "uplink_mode":"l3","create_allowed":true,"conflict_kind":"",
                     "candidates":[{"id":"fixture-existing-network","name":"现有网络"}]}],
+                    "host_access":[{"kind":"shared_dir","option":"shared_dirs[0]","value":"/sdcard (tag host)","root_access":true},
+                    {"kind":"environment_variable","option":"environment_variables[0]","value":"LD_PRELOAD=/sdcard/x.so"}],
+                    "host_access_count":2,
                     "private":"fixture-internal-source-observation"})");
                 result["source_path"] = source.ends_with(".001") ? source.substr(0, source.size() - 4) : source;
                 return TaskCompletion::success(result);
@@ -83,6 +86,7 @@ inline droidvm::web::PackageImportOperations fixture_package_imports(droidvm::Ta
                     return TaskCompletion::failure(ErrorCode::commit_uncertain, "Synthetic uncertain commit", result);
                 }
                 result["registered"] = true; result["done"] = 1; result["vm_id"] = "native-http-vm";
+                result["host_access_count"] = 2; result["host_access_accepted"] = request["accept_host_access"].asBool();
                 return TaskCompletion::success(result);
             });
         });
