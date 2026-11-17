@@ -6,14 +6,17 @@
 #include "runtime/log.h"
 #include "dispatcher.h"
 #include "requests.h"
+#include "admission.h"
 #include <sys/epoll.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <deque>
 #include <iostream>
 #include <memory>
@@ -22,8 +25,9 @@
 
 namespace droidvm {
 namespace {
-constexpr size_t max_clients = 64, max_input = 32u << 20, max_output = 16u << 20;
+constexpr size_t max_input = 32u << 20, max_output = 16u << 20;
 constexpr size_t per_client_output = 2u << 20, io_budget = 64u << 10;
+constexpr transport::AdmissionLimits admission{};
 struct Client {
     Fd fd;
     ClientSession session{{random_id(true), false}, {}, 0};
@@ -33,6 +37,7 @@ struct Client {
     std::deque<std::string> outgoing;
     bool eof = false;
     size_t pending = 0;
+    std::chrono::steady_clock::time_point connected = std::chrono::steady_clock::now();
     explicit Client(int socket) : fd(socket) {}
 };
 void watch(int epoll, int operation, int fd, uint64_t id, uint32_t flags) {
@@ -78,6 +83,14 @@ int serve(Instance& instance, RequestDispatcher& service, const char* token, int
     size_t input_reserved = 0, output_reserved = 0;
     std::array<epoll_event, 32> events{};
     bool subscribed = false;
+    const auto close_client = [&](decltype(clients)::iterator it) {
+        auto& client = *it->second;
+        service.disconnected(client.session);
+        input_reserved -= client.payload;
+        output_reserved -= client.queued;
+        epoll_ctl(epoll.get(), EPOLL_CTL_DEL, client.fd.get(), nullptr);
+        return clients.erase(it);
+    };
     while (true) {
         // Only subscribed connections need a bounded tail-poll interval. Signals
         // and network IO still wake epoll immediately; workers run no transport code.
@@ -89,7 +102,12 @@ int serve(Instance& instance, RequestDispatcher& service, const char* token, int
                 if (error.code() != ErrorCode::resource_exhausted && error.code() != ErrorCode::unavailable) throw;
             }
         }
-        int count = epoll_wait(epoll.get(), events.data(), events.size(), subscribed ? 25 : service.has_maintenance() ? 250 : -1);
+        // Connections that have not authenticated yet have a deadline (admission.h).
+        const bool awaiting_auth = std::any_of(clients.begin(), clients.end(), [](const auto& entry) {
+            return !entry.second->session.caller.authorized;
+        });
+        int count = epoll_wait(epoll.get(), events.data(), events.size(),
+            subscribed ? 25 : (awaiting_auth || service.has_maintenance()) ? 250 : -1);
         if (count < 0 && errno == EINTR) continue;
         if (count < 0) throw std::runtime_error("epoll_wait failed");
         for (int i = 0; i < count; ++i) {
@@ -108,7 +126,16 @@ int serve(Instance& instance, RequestDispatcher& service, const char* token, int
                 for (unsigned accepted = 0; accepted < 16; ++accepted) {
                     Fd socket(accept4(listener.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC));
                     if (socket.get() < 0) break;
-                    if (clients.size() >= max_clients) continue;
+                    size_t unauthenticated = 0;
+                    auto oldest = clients.end();
+                    for (auto it = clients.begin(); it != clients.end(); ++it) {
+                        if (it->second->session.caller.authorized) continue;
+                        ++unauthenticated;
+                        if (oldest == clients.end() || it->second->connected < oldest->second->connected) oldest = it;
+                    }
+                    const auto decision = transport::admit(admission, clients.size(), unauthenticated);
+                    if (decision == transport::Admit::refuse) continue;
+                    if (decision == transport::Admit::evict && oldest != clients.end()) close_client(oldest);
                     int enabled = 1;
                     setsockopt(socket.get(), IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled));
                     int send_buffer = 64 << 10;
@@ -195,7 +222,9 @@ int serve(Instance& instance, RequestDispatcher& service, const char* token, int
                         if (client.incoming.size() != target) continue;
                         if (!client.payload) {
                             const auto size = wire::payload_size(client.incoming.data());
-                            if (size > max_input - input_reserved) { alive = false; break; }
+                            if (size > transport::frame_limit(admission, client.session.caller.authorized, max_input - input_reserved)) {
+                                alive = false; break;
+                            }
                             input_reserved += size;
                             client.payload = size;
                             client.incoming.clear();
@@ -228,7 +257,10 @@ int serve(Instance& instance, RequestDispatcher& service, const char* token, int
                         response["type"] = "response";
                         response["request_id"] = correlation;
                         auto frame = wire::frame(wire::stringify(response), true);
-                        if (frame.size() > per_client_output - client.queued || frame.size() > max_output - output_reserved) {
+                        // Before auth only a little output may queue: a peer that never reads
+                        // must not take the shared output budget from the app.
+                        const auto output = transport::output_limit(admission, client.session.caller.authorized, per_client_output);
+                        if (client.queued > output || frame.size() > output - client.queued || frame.size() > max_output - output_reserved) {
                             alive = false; break;
                         }
                         client.queued += frame.size();
@@ -267,6 +299,11 @@ int serve(Instance& instance, RequestDispatcher& service, const char* token, int
                 epoll_ctl(epoll.get(), EPOLL_CTL_DEL, client.fd.get(), nullptr);
                 clients.erase(found);
             }
+        }
+        const auto now = std::chrono::steady_clock::now();
+        for (auto it = clients.begin(); it != clients.end();) {
+            if (transport::expired(admission, it->second->session.caller.authorized, now - it->second->connected)) it = close_client(it);
+            else ++it;
         }
         subscribed = false;
         for (auto it = clients.begin(); it != clients.end();) {
