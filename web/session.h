@@ -6,8 +6,10 @@
 #include <atomic>
 #include <memory>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -15,10 +17,11 @@ namespace droidvm::web {
 struct SessionLimits {
     size_t pairings = 4;
     size_t sessions = 32;
-    size_t exchanges_per_minute = 16;
+    size_t exchanges_per_minute = 16; // Pairing exchanges and LAN logins, per client.
     std::chrono::seconds pairing_ttl{300};
     std::chrono::seconds idle_ttl{1800};
     std::chrono::seconds absolute_ttl{43200};
+    size_t exchanges_per_minute_total = 256; // The same, across all clients.
 };
 struct PairingGrant { std::string token; };
 struct SessionView {
@@ -98,11 +101,12 @@ private:
     std::mutex mutex_;
     std::vector<Pairing> pairings_;
     std::vector<Session> sessions_;
-    Clock::time_point attempt_window_;
-    size_t attempts_ = 0;
+    struct Attempts { Clock::time_point window{}; size_t count = 0; };
+    Attempts attempts_{}; // All clients.
+    std::map<std::string, Attempts, std::less<>> client_attempts_;
     void expire(Clock::time_point now);
     void check_active() const;
-    void throttle(Clock::time_point now);
+    void throttle(Clock::time_point now, std::string_view client);
     void persist();
     void restore();
     std::string digest(std::string_view token) const;

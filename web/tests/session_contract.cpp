@@ -168,7 +168,7 @@ int main() {
             f.store.logout(first.token, first.session.csrf);
             f.store.exchange(pairing.token);
         });
-        test("global pairing throttle has fixed bounded window", [] {
+        test("client pairing throttle has fixed bounded window", [] {
             SessionLimits limits; limits.exchanges_per_minute = 2;
             Fixture f(limits);
             for (int i = 0; i < 2; ++i) rejects(ErrorCode::unauthenticated, [&] { f.store.exchange("bad"); });
@@ -176,6 +176,35 @@ int main() {
             rejects(ErrorCode::resource_exhausted, [&] { f.store.exchange("bad"); });
             f.time += 60s;
             f.login();
+        });
+        test("one client cannot lock out pairing for others but all share a ceiling", [] {
+            SessionLimits limits; limits.exchanges_per_minute = 2; limits.exchanges_per_minute_total = 5;
+            Fixture f(limits);
+            constexpr auto attacker = "127.0.0.1/uid=10200";
+            for (int i = 0; i < 2; ++i) rejects(ErrorCode::unauthenticated, [&] { f.store.exchange("bad", false, attacker); });
+            rejects(ErrorCode::resource_exhausted, [&] { f.store.exchange("bad", false, attacker); });
+            rejects(ErrorCode::resource_exhausted, [&] { f.store.grant_local(attacker); });
+            // The paired browser on this device and a LAN peer are not affected.
+            const auto pairing = f.store.issue_pairing(local);
+            const auto grant = f.store.exchange(pairing.token, false, "127.0.0.1/uid=10100");
+            f.store.authenticate(grant.token, std::nullopt, true, false, "127.0.0.1/uid=10100");
+            f.store.grant_local("192.0.2.10");
+            // Rejected attempts were not charged to the shared window: one is left.
+            rejects(ErrorCode::unauthenticated, [&] { f.store.exchange("bad", false, "192.0.2.11"); });
+            rejects(ErrorCode::resource_exhausted, [&] { f.store.exchange("bad", false, "192.0.2.12"); });
+            rejects(ErrorCode::resource_exhausted, [&] { f.store.grant_local("192.0.2.10"); });
+            f.time += 60s;
+            f.store.exchange(f.store.issue_pairing(local).token, false, attacker);
+            for (int i = 0; i < 4; ++i) f.store.grant_local("192.0.2." + std::to_string(20 + i));
+            rejects(ErrorCode::resource_exhausted, [&] { f.store.grant_local("192.0.2.30"); });
+        });
+        test("invalid throttle ceilings are rejected", [] {
+            for (const size_t total : {size_t(0), size_t(4097)}) {
+                SessionLimits limits; limits.exchanges_per_minute_total = total;
+                bool rejected = false;
+                try { SessionStore store(limits); } catch (const std::invalid_argument&) { rejected = true; }
+                require(rejected);
+            }
         });
         test("random failure does not consume pairing", [] {
             Fixture f; const auto pairing = f.store.issue_pairing(local);

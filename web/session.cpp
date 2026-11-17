@@ -13,11 +13,12 @@ SessionStore::SessionStore(SessionLimits limits, Now now, Random random,
       persistence_(std::move(persistence)), wall_now_(std::move(wall_now)) {
     if (!now_ || !wall_now_ || !limits_.pairings || limits_.pairings > 32 || !limits_.sessions || limits_.sessions > 128 ||
         !limits_.exchanges_per_minute || limits_.exchanges_per_minute > 256 ||
+        !limits_.exchanges_per_minute_total || limits_.exchanges_per_minute_total > 4096 ||
         limits_.pairing_ttl <= std::chrono::seconds::zero() || limits_.pairing_ttl > std::chrono::hours(1) ||
         limits_.idle_ttl <= std::chrono::seconds::zero() || limits_.absolute_ttl < limits_.idle_ttl ||
         limits_.absolute_ttl > std::chrono::hours(24 * 7))
         throw std::invalid_argument("Invalid browser session limits");
-    attempt_window_ = now_();
+    attempts_.window = now_();
     if (persistence_.load || persistence_.save || persistence_.digest) {
         if (!persistence_.load || !persistence_.save || !persistence_.digest)
             throw std::invalid_argument("Incomplete browser session persistence");
@@ -169,18 +170,33 @@ PairingGrant SessionStore::issue_pairing(const CallContext& local_admin) {
     pairings_.push_back({token, std::move(browser), now + limits_.pairing_ttl});
     return {std::move(token)};
 }
-void SessionStore::throttle(Clock::time_point now) {
-    if (now - attempt_window_ >= std::chrono::minutes(1)) { attempt_window_ = now; attempts_ = 0; }
-    if (attempts_ >= limits_.exchanges_per_minute)
+void SessionStore::throttle(Clock::time_point now, std::string_view client) {
+    // Fixed one-minute windows: one per client (HttpRequest::client), so that no client,
+    // e.g. another app on 127.0.0.1 or any LAN host, can use up everyone's budget, and a
+    // higher one across all clients that bounds the total work. A client bucket is only
+    // created by an attempt the shared window admitted, so at most twice the shared
+    // ceiling of them are live and stale ones are pruned once that many exist.
+    // Remaining limit: a peer that controls many addresses (IPv6) still reaches the
+    // shared ceiling; pairing tokens are 256-bit, so this is about availability only.
+    constexpr auto minute = std::chrono::minutes(1);
+    if (now - attempts_.window >= minute) attempts_ = {now, 0};
+    if (client_attempts_.size() > limits_.exchanges_per_minute_total)
+        std::erase_if(client_attempts_, [&](const auto& entry) { return now - entry.second.window >= minute; });
+    const auto found = client_attempts_.find(client);
+    if (found != client_attempts_.end() && now - found->second.window >= minute) found->second = {now, 0};
+    if ((found != client_attempts_.end() && found->second.count >= limits_.exchanges_per_minute) ||
+        attempts_.count >= limits_.exchanges_per_minute_total)
         throw ServiceError(ErrorCode::resource_exhausted, "Pairing exchange rate exceeded");
-    ++attempts_;
+    if (found != client_attempts_.end()) ++found->second.count;
+    else client_attempts_.emplace(std::string(client), Attempts{now, 1});
+    ++attempts_.count;
 }
 SessionGrant SessionStore::exchange(std::string_view pairing_token, bool remember, std::string_view client) {
     if (!valid_client(client)) throw ServiceError(ErrorCode::invalid_argument, "Invalid browser client");
     std::lock_guard lock(mutex_);
     const auto now = now_();
     expire(now);
-    throttle(now);
+    throttle(now, client);
     if (!valid(pairing_token)) denied();
     const auto pairing = std::find_if(pairings_.begin(), pairings_.end(), [&](const Pairing& item) {
         return equal(item.token, pairing_token);
@@ -206,7 +222,7 @@ SessionGrant SessionStore::grant_local(std::string_view client) {
     std::lock_guard lock(mutex_);
     const auto now = now_();
     expire(now);
-    throttle(now);
+    throttle(now, client);
     if (sessions_.size() >= limits_.sessions)
         throw ServiceError(ErrorCode::resource_exhausted, "Browser session limit reached");
     auto token = secret();
