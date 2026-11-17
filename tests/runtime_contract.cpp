@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <algorithm>
+#include <cerrno>
 
 using namespace droidvm;
 using namespace droidvm::test;
@@ -73,6 +74,49 @@ void parallel_and_restart() {
             check(text.find("worker=" + std::to_string(worker) + " record=" + std::to_string(i) + '\n') != std::string::npos,
                   "complete concurrent record");
 }
+void startup_failure_record() {
+    // The app's --data-dir: failures before RuntimeLog exists go to cache/daemon.log.
+    Temporary data;
+    struct RemoveCache {
+        int parent;
+        ~RemoveCache() {
+            Fd cache(openat(parent, "cache", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+            if (cache.get() >= 0) for (const char* name : {"daemon.log", "target"}) unlinkat(cache.get(), name, 0);
+            unlinkat(parent, "cache", AT_REMOVEDIR);
+        }
+    } remove_cache{data.directory.get()};
+    struct stat info{};
+    append_startup_failure(data.path, "no cache directory");
+    check(fstatat(data.directory.get(), "cache", &info, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT, "startup record creates no directory");
+    check(mkdirat(data.directory.get(), "cache", 0700) == 0, "create cache directory");
+    Fd cache(openat(data.directory.get(), "cache", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    check(cache.get() >= 0, "open cache directory");
+    append_startup_failure(data.path, "another daemon owns the runtime lock\ninjected");
+    {
+        RuntimeLog log(cache.get(), getuid());
+        log.write("INFO", "starting");
+    }
+    append_startup_failure(data.path, "second");
+    {
+        Fd reader(openat(cache.get(), "daemon.log", O_RDONLY | O_CLOEXEC));
+        const auto text = contents(reader.get());
+        check(text.find(" ERROR droidvmd: startup failed: another daemon owns the runtime lock injected\n") != std::string::npos
+            && text.find(" INFO droidvmd: starting\n") != std::string::npos && text.find(" ERROR droidvmd: startup failed: second\n") != std::string::npos
+            && std::count(text.begin(), text.end(), '\n') == 3, "startup failures append single-line records a later daemon keeps");
+        check(fstat(reader.get(), &info) == 0 && (info.st_mode & 0777) == 0600 && info.st_uid == getuid(), "startup record keeps the private log mode");
+    }
+    check(unlinkat(cache.get(), "daemon.log", 0) == 0, "remove log");
+    Fd target(openat(cache.get(), "target", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
+    check(target.get() >= 0 && symlinkat("target", cache.get(), "daemon.log") == 0, "plant log link");
+    append_startup_failure(data.path, "through link");
+    check(fstat(target.get(), &info) == 0 && info.st_size == 0, "startup record never follows a link");
+    check(unlinkat(cache.get(), "daemon.log", 0) == 0, "remove link");
+    Fd oversized(openat(cache.get(), "daemon.log", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
+    const auto size = static_cast<off_t>(RuntimeLog::max_bytes + 1);
+    check(oversized.get() >= 0 && ftruncate(oversized.get(), size) == 0, "oversized log");
+    append_startup_failure(data.path, "oversized");
+    check(fstat(oversized.get(), &info) == 0 && info.st_size == size, "startup record never grows or truncates an oversized log");
+}
 void cleanup_continues_after_failure() {
     Cleanup cleanup;
     std::vector<std::string> stages;
@@ -108,5 +152,6 @@ int main() {
     return run({{"bounded_records_same_reader_inode", bounds_and_reader},
                 {"concurrent_lines_and_restart", parallel_and_restart},
                 {"write_failure_disables_sink", write_failure},
+                {"startup_failure_record", startup_failure_record},
                 {"cleanup_continues_after_failure", cleanup_continues_after_failure}});
 }

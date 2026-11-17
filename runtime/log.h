@@ -3,6 +3,7 @@
 #include "common/fd.h"
 #include <sys/types.h>
 #include <mutex>
+#include <string>
 #include <string_view>
 
 namespace droidvm {
@@ -19,4 +20,10 @@ private:
     size_t size_ = 0;
     std::mutex mutex_;
 };
+// Startup failures before RuntimeLog exists (runtime lock held by another
+// daemon, unusable run directory...) would otherwise only reach stderr, which
+// the app's launcher discards. Append one ERROR record to an EXISTING
+// <data_directory>/cache/daemon.log, with RuntimeLog's ownership, mode and
+// regular-file checks. Creates no directory; best effort, never throws.
+void append_startup_failure(const std::string& data_directory, std::string_view message) noexcept;
 }

@@ -321,6 +321,9 @@ private:
 }
 
 int main(int argc, char** argv) {
+    // The --data-dir until daemon.log is open. Earlier failures (runtime lock,
+    // run directory) only reach stderr, which the app's launcher discards.
+    std::string startup_log_directory;
     try {
         // Internal self-exec helpers: before locks, services or persistence.
         if (argc == 2 && std::string_view(argv[1]) == "--probe-vulkan-blit")
@@ -366,6 +369,7 @@ int main(int argc, char** argv) {
 #endif
             else throw std::runtime_error("invalid arguments; use --help");
         }
+        startup_log_directory = data_directory;
         if ((directory.empty() == data_directory.empty()) || apk.empty())
             throw std::runtime_error("exactly one of --run-dir/--data-dir and --apk are required");
         if (configuration_owner && data_directory.empty())
@@ -404,6 +408,7 @@ int main(int argc, char** argv) {
         if (layout) {
             layout->prepare_cache();
             log = std::make_unique<droidvm::RuntimeLog>(layout->cache_fd(), layout->owner());
+            startup_log_directory.clear(); // The handler below logs from here on.
             log->write("INFO", "starting pid=" + std::to_string(getpid()));
         }
         try {
@@ -1365,6 +1370,7 @@ int main(int argc, char** argv) {
         }
     } catch (const std::exception& error) {
         std::cerr << "droidvmd: " << error.what() << '\n';
+        droidvm::append_startup_failure(startup_log_directory, error.what());
         return 1;
     }
 }

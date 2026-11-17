@@ -22,6 +22,19 @@ void append(int fd, std::string_view value) {
         value.remove_prefix(static_cast<size_t>(count));
     }
 }
+// One printable record line, exactly as RuntimeLog::write formats it.
+std::string record(std::string_view level, std::string_view message) {
+    timespec now{};
+    clock_gettime(CLOCK_REALTIME, &now);
+    std::string line = std::to_string(now.tv_sec) + "." + std::to_string(now.tv_nsec / 1000000) + " ";
+    line.append(level.substr(0, 16));
+    line += " droidvmd: ";
+    for (char ch : message.substr(0, RuntimeLog::max_message))
+        line += static_cast<unsigned char>(ch) < 32 || ch == 127 ? ' ' : ch;
+    if (message.size() > RuntimeLog::max_message) line += " [truncated]";
+    line += '\n';
+    return line;
+}
 }
 RuntimeLog::RuntimeLog(int directory, uid_t owner)
     : file_(openat(directory, "daemon.log", O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600)) {
@@ -43,15 +56,7 @@ void RuntimeLog::write(std::string_view level, std::string_view message) noexcep
     try {
         std::lock_guard guard(mutex_);
         if (file_.get() < 0) return;
-        timespec now{};
-        clock_gettime(CLOCK_REALTIME, &now);
-        std::string line = std::to_string(now.tv_sec) + "." + std::to_string(now.tv_nsec / 1000000) + " ";
-        line.append(level.substr(0, 16));
-        line += " droidvmd: ";
-        for (char ch : message.substr(0, max_message))
-            line += static_cast<unsigned char>(ch) < 32 || ch == 127 ? ' ' : ch;
-        if (message.size() > max_message) line += " [truncated]";
-        line += '\n';
+        const auto line = record(level, message);
         if (size_ + line.size() > max_bytes) {
             require(ftruncate(file_.get(), 0) == 0, "truncate daemon log");
             constexpr std::string_view marker = "--- daemon log size limit reached; older records discarded ---\n";
@@ -67,5 +72,24 @@ void RuntimeLog::write(std::string_view level, std::string_view message) noexcep
         file_ = Fd();
         std::fputs("droidvmd: persistent log write failed; logging disabled\n", stderr);
     }
+}
+void append_startup_failure(const std::string& data_directory, std::string_view message) noexcept {
+    try {
+        if (data_directory.empty()) return;
+        Fd data(open(data_directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        struct stat info{};
+        if (data.get() < 0 || fstat(data.get(), &info) != 0) return;
+        const uid_t owner = info.st_uid; // RuntimeLayout's owner rule.
+        Fd cache(openat(data.get(), "cache", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (cache.get() < 0 || fstat(cache.get(), &info) != 0 || (info.st_uid != owner && info.st_uid != geteuid())) return;
+        Fd file(openat(cache.get(), "daemon.log", O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600));
+        if (file.get() < 0 || fstat(file.get(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_nlink != 1
+            || (info.st_uid != owner && info.st_uid != geteuid())) return;
+        if (fchown(file.get(), owner, owner) != 0 || fchmod(file.get(), 0600) != 0) return;
+        // A running daemon may own this log: never truncate it here. An
+        // oversized log is bounded by the next RuntimeLog instead.
+        if (info.st_size < 0 || static_cast<uint64_t>(info.st_size) > RuntimeLog::max_bytes) return;
+        append(file.get(), record("ERROR", "startup failed: " + std::string(message)));
+    } catch (...) {}
 }
 }
