@@ -60,6 +60,13 @@ struct Fixture {
         throw std::runtime_error("preference task timed out");
     }
     TaskView run(const Json::Value& request) { return finish(service->start(admin, request)); }
+    void settle(const TaskRef& ref) {
+        for (unsigned i = 0; i < 2000; ++i) {
+            if (task_terminal(tasks.get(admin, ref).state)) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        throw std::runtime_error("blocker task timed out");
+    }
 };
 }
 int main() {
@@ -139,12 +146,19 @@ int main() {
         {
             Fixture f; std::promise<void> entered, release;
             auto gate = release.get_future().share();
+            // The blocker co-owns the gate's shared state and is released on every
+            // exit. Cancelling a queued task finishes it synchronously, so wait for
+            // the blocker as well: its worker must not wake on a freed promise.
+            struct Release { std::promise<void>& value; ~Release() { try { value.set_value(); } catch (...) {} } } guard{release};
             TaskSpec blocker; blocker.kind = "blocker"; blocker.resource = "blocker"; blocker.background = true;
-            f.tasks.submit(admin, blocker, [&](TaskControl&) { entered.set_value(); gate.wait(); return TaskCompletion::success(); });
+            const auto blocker_ref = f.tasks.submit(admin, blocker, [&entered, gate](TaskControl&) {
+                entered.set_value(); gate.wait(); return TaskCompletion::success();
+            });
             entered.get_future().wait();
             const auto queued = f.service->start(admin, f.request("cancelled"));
             f.tasks.cancel(admin, queued.ref); release.set_value();
             const auto cancelled = f.finish(queued);
+            f.settle(blocker_ref);
             check(cancelled.state == TaskState::cancelled && cancelled.result["expected"].isNull() && cancelled.result["values"].isNull() &&
                 !cancelled.result["saved"].asBool() && !cancelled.result["uncertain"].asBool() && f.writes == 0, "queued cancellation lacks no-effect receipt");
         }

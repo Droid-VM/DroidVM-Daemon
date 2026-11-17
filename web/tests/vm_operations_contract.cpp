@@ -104,7 +104,10 @@ int main() {
         });
         test("queued cancellation never enters runtime", [] {
             Fixture f; std::promise<void> started, release; auto wait = release.get_future().share();
-            const auto blocker = f.tasks.submit(admin, {"blocker", "", 4, true, true}, [&](TaskControl&) {
+            // The blocker co-owns the gate's shared state and is released on every
+            // exit; the test waits for it so no worker wakes on a freed promise.
+            struct Release { std::promise<void>& value; ~Release() { try { value.set_value(); } catch (...) {} } } guard{release};
+            const auto blocker = f.tasks.submit(admin, {"blocker", "", 4, true, true}, [&started, wait](TaskControl&) {
                 started.set_value(); wait.wait(); return TaskCompletion::success();
             });
             started.get_future().wait();
@@ -112,6 +115,12 @@ int main() {
             auto cancelled = f.tasks.cancel(f.grant.session.caller, {f.tasks.epoch(), id});
             release.set_value();
             check(cancelled.state == TaskState::cancelled && f.finish(id).state == TaskState::cancelled && f.effects == 0);
+            bool blocker_done = false;
+            for (int i = 0; i < 3000 && !blocker_done; ++i) {
+                blocker_done = task_terminal(f.tasks.get(admin, blocker).state);
+                if (!blocker_done) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            check(blocker_done);
         });
         test("deduplication expires with task retention and remains owner scoped", [] {
             auto time = TaskService::Clock::now(); TaskLimits config; config.retention = std::chrono::milliseconds(10);

@@ -192,26 +192,53 @@ void concurrent_network_imports() {
         "one whole batch wins; rejected imports leave no new networks");
 }
 void full_capacity_network_import() {
-    Temporary temp;
-    Json::Value document; document["networks"] = Json::Value(Json::arrayValue);
-    document["root_padding"] = "";
-    Json::Value operations(Json::arrayValue);
-    for (int i = 0; i < 32; ++i) {
-        auto original = network("n" + std::to_string(i));
-        original["payload"] = std::string(240u << 10, 'x');
-        document["networks"].append(original);
-        auto edited = original; edited["name"] = "m" + std::to_string(i);
-        operations.append(import_edit(original, edited));
+    // Imports persist the validator-normalized row (an L3 network gains an
+    // empty "l3" section), exactly like create/update. Seed rows that are
+    // already normalized so renaming them keeps the document size; optionally
+    // leave the first row raw so the import itself must grow the document.
+    const auto seed = [](bool normalize_all, Json::Value& document, Json::Value& operations) {
+        document = Json::Value(Json::objectValue);
+        document["networks"] = Json::Value(Json::arrayValue);
+        document["root_padding"] = "";
+        operations = Json::Value(Json::arrayValue);
+        for (int i = 0; i < 32; ++i) {
+            auto original = network("n" + std::to_string(i));
+            original["payload"] = std::string(240u << 10, 'x');
+            if (normalize_all || i != 0) config::validate_network(original);
+            document["networks"].append(original);
+            auto edited = original; edited["name"] = "m" + std::to_string(i);
+            operations.append(import_edit(original, edited));
+        }
+        const auto initial_size = config::encode_json(document).size();
+        document["root_padding"] = std::string(config::JsonFile::max_bytes - initial_size, 'r');
+    };
+    {
+        Temporary temp;
+        Json::Value document, operations;
+        seed(true, document, operations);
+        config::JsonFile file(temp.directory.get(), "networks.json", getuid()); file.save(document);
+        NetworkConfigService service(temp.directory.get(), getuid());
+        check(service.merge_if_matches(admin, operations).size() == 32, "full capacity import accepted");
+        const auto saved = file.load()->value;
+        check(config::encode_json(saved).size() == config::JsonFile::max_bytes
+            && saved["root_padding"] == document["root_padding"] && saved["networks"][31]["name"] == "m31",
+            "complete storage capacity and opaque root data survive one import");
     }
-    const auto initial_size = config::encode_json(document).size();
-    document["root_padding"] = std::string(config::JsonFile::max_bytes - initial_size, 'r');
-    config::JsonFile file(temp.directory.get(), "networks.json", getuid()); file.save(document);
-    NetworkConfigService service(temp.directory.get(), getuid());
-    check(service.merge_if_matches(admin, operations).size() == 32, "full capacity import accepted");
-    const auto saved = file.load()->value;
-    check(config::encode_json(saved).size() == config::JsonFile::max_bytes
-        && saved["root_padding"] == document["root_padding"] && saved["networks"][31]["name"] == "m31",
-        "complete storage capacity and opaque root data survive one import");
+    {
+        Temporary temp;
+        Json::Value document, operations;
+        seed(false, document, operations);
+        config::JsonFile file(temp.directory.get(), "networks.json", getuid()); file.save(document);
+        NetworkConfigService service(temp.directory.get(), getuid());
+        const auto before = service.snapshot(admin).revision;
+        const auto first = document["networks"][0]["id"].asString();
+        error(ErrorCode::resource_exhausted, [&] { service.merge_if_matches(admin, operations); });
+        const auto kept = file.load()->value;
+        check(kept == document && config::encode_json(kept).size() == config::JsonFile::max_bytes
+            && service.snapshot(admin).revision == before && service.get(admin, first)["name"] == "n0"
+            && !service.get(admin, first).isMember("l3"),
+            "an import whose normalization outgrows storage changes neither file nor revision");
+    }
 }
 void persistent_network_ownership() {
     Temporary temp;

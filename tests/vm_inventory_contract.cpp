@@ -1720,7 +1720,12 @@ void configured_start_binding() {
     const auto id = initial["id"].asString();
     error(ErrorCode::unauthenticated, [&] { inventory.start_configured({}, id, initial); });
     error(ErrorCode::permission_denied, [&] { inventory.start_configured({"reader", true, true, false}, id, initial); });
+    // Unknown IDs answer exactly like hidden managed VMs, attached or not.
+    error(ErrorCode::not_found, [&] { inventory.start_configured(admin, id, initial); });
+    // A known legacy entry reaches the guard for unattached configuration.
+    check(inventory.create(admin, initial) == id, "legacy entry created before attaching persistent configuration");
     error(ErrorCode::unavailable, [&] { inventory.start_configured(admin, id, initial); });
+    check(inventory.remove(admin, id) && fixture.starts == 0, "legacy entry removed before attaching persistent configuration");
     VmConfigService store(directory.get(), getuid(), {}, [&](const Json::Value& doc) { return inventory.prepare_config(doc); });
     auto view = store.snapshot(admin);
     auto document = view->document;

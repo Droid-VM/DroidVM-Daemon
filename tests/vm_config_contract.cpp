@@ -4,6 +4,7 @@
 #include "common/identity.h"
 #include "services/vm_config.h"
 #include "services/vm_config_upload.h"
+#include "store/network_config.h"
 #include "store/vm_config.h"
 #include "store/vm_ownership.h"
 #include <atomic>
@@ -115,10 +116,15 @@ void network_upload_full_capacity_and_conflict() {
     bytes.resize(NetworkConfigService::max_import_bytes, ' ');
     const auto upload = stage_network(uploads, bytes);
     auto result = uploads.commit_network(admin, upload);
-    check(result.size() == 1 && result[0] == value["id"] && networks.get(admin, value["id"].asString()) == value,
-        "maximum network upload commits through atomic service");
+    // The import stores the validator-normalized row, like create/update: an L3
+    // network without an "l3" section is saved with an empty one.
+    const auto observed = networks.get(admin, value["id"].asString());
+    auto normalized = value; config::validate_network(normalized);
+    check(result.size() == 1 && result[0] == value["id"] && observed == normalized && observed["l3"].isObject(),
+        "maximum network upload commits the normalized row through atomic service");
     error(ErrorCode::not_found, [&] { uploads.commit_network(admin, upload); });
-    document["operations"][0]["expected"] = value;
+    // Expect exactly what get() returned, so only the concurrent update conflicts.
+    document["operations"][0]["expected"] = observed;
     document["operations"][0]["config"]["name"] = "stale";
     const auto stale = stage_network(uploads, wire::stringify(document));
     value["name"] = "concurrent"; networks.update(admin, value);
