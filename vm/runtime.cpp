@@ -66,6 +66,24 @@ Json::Value& child(Json::Value& parent, const char* key) {
     if (!parent[key].isObject()) parent[key] = Json::Value(Json::objectValue);
     return parent[key];
 }
+// config::migrate_vm (ensure_serial_defaults) gives every VM it normalises serial 1-4,
+// all fixed: serial 1 on the app console, 2-4 discarded. Managed VMs go through it
+// too, so these exact entries are inert; any other serial entry is still a channel.
+bool migration_serial_default(const Json::Value& port) {
+    if (!port.isObject()) return false;
+    for (const auto& key : port.getMemberNames())
+        if (key != "hardware" && key != "num" && key != "backend" && key != "console" && key != "fixed") return false;
+    const auto& hardware = port["hardware"];
+    const auto& num = port["num"];
+    const auto& backend = port["backend"];
+    const auto& console = port["console"];
+    const auto& fixed = port["fixed"];
+    if (!fixed.isBool() || !fixed.asBool() || !hardware.isString() || lower(hardware.asString()) != "serial" ||
+        !num.isIntegral() || num.asInt64() < 1 || num.asInt64() > 4 || !backend.isString()) return false;
+    const auto first = num.asInt64() == 1;
+    if (lower(backend.asString()) != (first ? "app_console" : "sink")) return false;
+    return console.isNull() || (console.isBool() && (!console.asBool() || first));
+}
 void require_private_config(const Json::Value& value) {
     // This is a trusted rescue-runtime capability, not a user-facing VM option.
     // Restrict channels before any command construction can create file/USB/
@@ -77,9 +95,20 @@ void require_private_config(const Json::Value& value) {
     const auto& strace = config::member(value, "strace");
     if (!backend.isString() || (backend.asString() != "qemu" && backend.asString() != "QEMU") ||
         !agent.isBool() || !agent.asBool() || (!strace.isNull() && (!strace.isBool() || strace.asBool()))) reject();
-    for (const char* key : {"extra_options", "environment_variables", "networks", "peripherals", "shared_dirs", "serial_ports"}) {
+    for (const char* key : {"extra_options", "environment_variables", "networks", "peripherals", "shared_dirs"}) {
         const auto& entries = config::member(value, key);
         if (!entries.isNull() && (!entries.isArray() || !entries.empty())) reject();
+    }
+    const auto& serial = config::member(value, "serial_ports");
+    if (!serial.isNull()) {
+        if (!serial.isArray()) reject();
+        std::array<bool, 5> seen{};
+        for (const auto& port : serial) {
+            if (!migration_serial_default(port)) reject();
+            auto& slot = seen[static_cast<size_t>(port["num"].asInt64())];
+            if (slot) reject();
+            slot = true;
+        }
     }
 }
 // new String(bytes, UTF_8): malformed sequences become U+FFFD.

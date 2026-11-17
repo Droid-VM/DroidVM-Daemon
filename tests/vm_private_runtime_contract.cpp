@@ -41,6 +41,19 @@ Json::Value definition() {
     value["boot"]["linux"]["source"] = "manual";
     return value;
 }
+// What config::migrate_vm (ensure_serial_defaults) adds to a VM without serial ports.
+Json::Value migration_serial_ports() {
+    Json::Value ports(Json::arrayValue);
+    for (int num = 1; num < 5; ++num) {
+        Json::Value port;
+        port["hardware"] = "serial"; port["num"] = num;
+        port["backend"] = num == 1 ? "app_console" : "sink";
+        if (num == 1) port["console"] = true;
+        port["fixed"] = true;
+        ports.append(std::move(port));
+    }
+    return ports;
+}
 void private_history_has_no_file() {
     Fixture fixture;
     auto value = definition();
@@ -172,7 +185,22 @@ void unsafe_private_channels_refused() {
     for (const char* key : {"extra_options", "environment_variables", "networks", "peripherals", "shared_dirs", "serial_ports"}) {
         value = definition(); value[key].append("external-channel"); expect_refused(value);
     }
+    // The migration defaults do not open the door to other serial channels.
+    value = definition(); value["serial_ports"] = migration_serial_ports();
+    value["serial_ports"][1]["backend"] = "file"; expect_refused(value);
+    value = definition(); value["serial_ports"] = migration_serial_ports();
+    value["serial_ports"][0]["path"] = "/data/local/tmp/console"; expect_refused(value);
+    value = definition(); value["serial_ports"] = migration_serial_ports();
+    value["serial_ports"].append(value["serial_ports"][3]); expect_refused(value);
     check(fixture.callbacks == 0 && fixture.events.drain().empty(), "unsafe configurations emit no diagnostics");
+}
+// Managed rescue VMs pass through config::migrate_vm like every VM, which adds the four
+// fixed serial ports; refusing them made every WebUI agent operation fail.
+void migration_serial_defaults_accepted() {
+    Fixture fixture;
+    auto value = definition(); value["serial_ports"] = migration_serial_ports();
+    vm::VmRuntime target(value["id"].asString(), value, fixture.context);
+    check(fixture.callbacks == 0, "accepting the migration serial defaults emits no diagnostics");
 }
 }
 int main() {
@@ -180,5 +208,6 @@ int main() {
         {"private_admission_and_worker", private_admission_and_worker},
         {"isolation_is_not_a_json_option", isolation_is_not_a_json_option},
         {"private_lease_outlives_worker", private_lease_outlives_worker},
-        {"unsafe_private_channels_refused", unsafe_private_channels_refused}});
+        {"unsafe_private_channels_refused", unsafe_private_channels_refused},
+        {"migration_serial_defaults_accepted", migration_serial_defaults_accepted}});
 }
