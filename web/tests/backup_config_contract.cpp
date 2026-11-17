@@ -28,7 +28,7 @@ void contract() {
     };
     bindings.preview = [](const CallContext&, const std::string& id) {
         require(id == "upload");
-        return wire::parse(R"({"previewToken":"proof","revisions":{"vms":"v1","disks":"d1","networks":"n1"},"categories":{"vms":{"present":true,"count":2,"added":1,"replaced":1},"disks":{"present":false,"count":0,"added":0,"replaced":0},"networks":{"present":true,"count":1,"added":1,"replaced":0}},"host_access":[{"id":"vm-1","name":"Router","replaces":true,"host_access":[{"kind":"shared_dir","option":"shared_dirs[0]","value":"/ (tag host)","root_access":true},{"kind":"extra_option","option":"extra_options[0]","value":"--evil"}],"host_access_count":3,"private":"PRIVATE"}],"host_access_vms":1,"private":"PRIVATE"})");
+        return wire::parse(R"json({"previewToken":"proof","revisions":{"vms":"v1","disks":"d1","networks":"n1"},"categories":{"vms":{"present":true,"count":2,"added":1,"replaced":1},"disks":{"present":false,"count":0,"added":0,"replaced":0},"networks":{"present":true,"count":1,"added":1,"replaced":0}},"host_access":[{"id":"vm-1","name":"Router","replaces":true,"host_access":[{"kind":"shared_dir","option":"shared_dirs[0]","value":"/ (tag host)","root_access":true},{"kind":"extra_option","option":"extra_options[0]","value":"--evil"}],"host_access_count":3,"private":"PRIVATE"}],"host_access_vms":1,"private":"PRIVATE"})json");
     };
     bindings.commit = [&](const CallContext&, const std::string& id, const std::string& token, bool accept_host_access) {
         require(id == "upload" && token == "proof"); ++commits; accepted_host_access = accept_host_access;
