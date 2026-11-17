@@ -619,18 +619,20 @@ Json::Value RequestDispatcher::execute_background(const CallContext& caller, con
         return result;
     } catch (const ServiceError& error) {
         if (runtime_command(command)) return failure(error);
-        if (command == "network_config_get" || command == "network_config_update") return failure(error);
+        // Revisioned clients create through network_create: a definite refusal
+        // (name reserved by an inactive row, closed gate) keeps its code so it
+        // is never mistaken for an unknown commit outcome.
+        if (command == "network_config_get" || command == "network_config_update" || command == "network_create") return failure(error);
         if (runtime_ && command == "network_modify" && error.code() == ErrorCode::conflict) return failure(error);
         if (host_command(command)) return failure(error);
         if (error.code() == ErrorCode::commit_uncertain || error.code() == ErrorCode::io_error || error.code() == ErrorCode::resource_exhausted)
             return failure(error);
-        if (command == "network_create" && error.code() == ErrorCode::conflict) result["message"] = "failed to create network";
-        else if (command == "network_modify" && error.code() == ErrorCode::not_found) result["message"] = "failed to modify network";
+        if (command == "network_modify" && error.code() == ErrorCode::not_found) result["message"] = "failed to modify network";
         else if (command == "network_info" && error.code() == ErrorCode::not_found) result["message"] = "network not found";
         else result["message"] = "internal error";
         return result;
     } catch (...) {
-        if (command == "network_config_get" || command == "network_config_update")
+        if (command == "network_config_get" || command == "network_config_update" || command == "network_create")
             return failure(ServiceError(ErrorCode::internal, "Network configuration result unknown; reload before retrying"));
         result["message"] = "internal error"; return result;
     }

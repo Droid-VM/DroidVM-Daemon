@@ -1468,6 +1468,17 @@ void conditional_network_adapter() {
         "configuration operations use bounded workers");
     auto value = config("network"); value["schema"] = 2; value["bridge_name"] = "brtest";
     const auto id = networks.create(admin, value);
+    // Creation refusals are definite and keep their code and reason; a client
+    // must not read them as an unknown commit outcome.
+    Json::Value duplicate; duplicate["config"] = value; duplicate["config"]["id"] = random_id(true);
+    auto refused = dispatcher.execute_background(admin, "network_create", duplicate);
+    check(refused["success"] == false && refused["error"]["code"] == "INVALID_ARGUMENT"
+        && refused["message"].asString().find("Config name already exists") != std::string::npos,
+        "network_create reports a reserved name as a structured rejection");
+    duplicate["config"] = value;
+    refused = dispatcher.execute_background(admin, "network_create", duplicate);
+    check(refused["success"] == false && refused["error"]["code"] == "CONFLICT", "network_create reports an existing ID as a structured conflict");
+    check(networks.list(admin).size() == 1, "refused creations write nothing");
     Json::Value read; read["network_id"] = id;
     auto response = dispatcher.execute_background(admin, "network_config_get", read);
     check(response["success"] == true && response["config"] == networks.get(admin, id)
