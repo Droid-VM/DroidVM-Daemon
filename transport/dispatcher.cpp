@@ -653,7 +653,15 @@ Json::Value RequestDispatcher::execute_vm(const CallContext& caller, const std::
         } else if (command == "vm_bootscan") {
             const auto image = legacy_id(request, "image");
             if (image.empty()) { result["message"] = "missing image"; return result; }
-            result["entries"] = vms_->boot_scan(caller, image);
+            // What lbx says about the image (empty, no partition table, nothing it can read) is
+            // the answer the editor needs, not an internal fault: pass it on under a fixed prefix
+            // the app recognises. Refusals (ServiceError) still take the generic path below.
+            try { result["entries"] = vms_->boot_scan(caller, image); }
+            catch (const ServiceError&) { throw; }
+            catch (const std::exception& error) {
+                result["message"] = std::string("boot scan failed: ") + error.what();
+                return result;
+            }
         } else if (command == "vm_list") {
             result["data"] = vms_->list(caller);
         } else if (command == "vm_stop_all") {
