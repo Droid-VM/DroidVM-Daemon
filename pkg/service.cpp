@@ -192,7 +192,7 @@ ExportTask::ExportTask(const PkgContext& context, std::shared_ptr<std::atomic<bo
         }
     }
     vm_id_ = config::uuid(vm);
-    const auto& app = config::member(context_.vms->app_config(), "optimize_sdcard");
+    const auto app = config::member(context_.vms->app_config(), "optimize_sdcard");
     optimize_ = app.isBool() ? app.asBool() : true;
     manifest_.created_at = now_ms();
     manifest_.app_version = DROIDVM_VERSION_NAME;
