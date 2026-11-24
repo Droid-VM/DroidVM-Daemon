@@ -905,8 +905,25 @@ struct Builder {
         static const Json::Value empty_object(Json::objectValue);
         int camera_seen = 0;
         bool uvc_skipped = false;
+        bool battery_done = false;
         for (const auto& peripheral : list) {
             const auto type = java_enum(peripheral, "type", "VIRTIO_SOUND", peripheral_types);
+            // GOLDFISH_BATTERY: crosvm's goldfish battery, which mirrors the
+            // phone's (charge level, charging, health). crosvm has one battery
+            // device, so one per VM; a VM configured before the row existed
+            // passes --battery among its extra options, and then the row adds
+            // nothing.
+            if (type == "GOLDFISH_BATTERY") {
+                if (battery_done) continue;
+                battery_done = true;
+                if (extra_has("--battery")) {
+                    launch.warnings.push_back("peripheral goldfish_battery: --battery is among the extra options");
+                    continue;
+                }
+                args.push_back("--battery");
+                args.push_back("type=goldfish");
+                continue;
+            }
             // USB_CAMERA: one emulated USB (UVC) camera per row on crosvm's
             // xHCI. A row left on "follow the system" hands over its position
             // among the USB camera rows instead of an id, which is what makes
