@@ -21,6 +21,7 @@
 #include <map>
 #include <set>
 #include <cerrno>
+#include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
 
@@ -29,6 +30,9 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr auto progress_interval = std::chrono::milliseconds(500);
 const CallContext internal{"vm-package", true, true, true};
+bool all_zero(const char* data, size_t size) {
+    return size > 0 && data[0] == 0 && std::memcmp(data, data + 1, size - 1) == 0;
+}
 void require_package_access(const CallContext& caller) {
     if (!caller.authenticated) throw ServiceError(ErrorCode::unauthenticated, "Authentication required");
     if (!caller.administrator || !caller.manage_tasks || caller.principal.empty())
@@ -495,7 +499,7 @@ private:
     void unpack();
     void extract(PackageInput& input);
     void on_entry(const std::string& name, int64_t size, Source& content);
-    void copy(Source& in, const std::string& out, int64_t size, int done);
+    void copy(Source& in, const std::string& out, int64_t size, int done, bool sparse);
     void relink();
     void remap_disks();
     void remap_boots();
@@ -755,7 +759,7 @@ void ImportTask::on_entry(const std::string& name, int64_t size, Source& content
     if (auto* disk = manifest_.find_disk(name)) {
         if (input_ && disk->target) throw ServiceError(ErrorCode::invalid_argument, "Package contains a duplicate disk");
         const auto target = unique_file(vm_dir_, component(disk->name, "disk.img"));
-        copy(content, target, size, static_cast<int>(disks_.size()));
+        copy(content, target, size, static_cast<int>(disks_.size()), true);
         disk->target = target;
         disks_.push_back(static_cast<size_t>(disk - manifest_.disks.data()));
         return;
@@ -764,12 +768,17 @@ void ImportTask::on_entry(const std::string& name, int64_t size, Source& content
         if (input_ && boot->target) throw ServiceError(ErrorCode::invalid_argument, "Package contains a duplicate boot file");
         const auto dir = path_join(vm_dir_, "boot");
         const auto target = unique_file(dir, component(boot->name, "boot.img"));
-        copy(content, target, size, static_cast<int>(disks_.size() + boots_.size()));
+        copy(content, target, size, static_cast<int>(disks_.size() + boots_.size()), false);
         boot->target = target;
         boots_.push_back(static_cast<size_t>(boot - manifest_.boots.data()));
     }
 }
-void ImportTask::copy(Source& in, const std::string& out, int64_t size, int done) {
+// A disk is written sparsely: a buffer of zeros is skipped rather than written
+// and the length is set at the end, so a fresh 16-32 GiB data store whose only
+// data is its label does not take its full size on the phone the moment it is
+// imported. The file is new (FileSink creates it exclusively), so every byte
+// left unwritten reads as zero.
+void ImportTask::copy(Source& in, const std::string& out, int64_t size, int done, bool sparse) {
     Json::Value data;
     data["done"] = done;
     data["total"] = total_;
@@ -799,7 +808,8 @@ void ImportTask::copy(Source& in, const std::string& out, int64_t size, int done
             check_cancel();
             const auto count = in.read(buffer.data(), static_cast<size_t>(std::min<int64_t>(remaining, static_cast<int64_t>(buffer.size()))));
             if (!count) throw Error("entry " + file_name(out) + ": short read");
-            sink.write(buffer.data(), count);
+            if (sparse && all_zero(buffer.data(), count)) sink.skip(count);
+            else sink.write(buffer.data(), count);
             bytes_ += count;
             remaining -= static_cast<int64_t>(count);
             written += static_cast<int64_t>(count);
@@ -810,6 +820,7 @@ void ImportTask::copy(Source& in, const std::string& out, int64_t size, int done
                 last = now;
             }
         }
+        if (sparse) sink.set_length(static_cast<uint64_t>(size));
         sink.close();
     }
     data["done"] = done + 1;

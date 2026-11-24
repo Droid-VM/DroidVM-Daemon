@@ -190,6 +190,20 @@ void FileSink::write_at(uint64_t offset, std::string_view data) {
         done += static_cast<size_t>(count);
     }
 }
+void FileSink::skip(uint64_t size) {
+    if (fd_.get() < 0) throw Error("Stream Closed");
+    flush();
+    if (lseek(fd_.get(), static_cast<off_t>(size), SEEK_CUR) < 0) throw Error(errno_message("seek", errno));
+    position_ += size;
+}
+void FileSink::set_length(uint64_t length) {
+    if (fd_.get() < 0) throw Error("Stream Closed");
+    flush();
+    while (ftruncate(fd_.get(), static_cast<off_t>(length)) != 0) {
+        if (errno == EINTR) continue;
+        throw Error(errno_message("truncate", errno));
+    }
+}
 void FileSink::close() {
     if (fd_.get() < 0) return;
     flush();

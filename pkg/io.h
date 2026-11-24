@@ -114,6 +114,11 @@ public:
     void flush();
     // RandomAccessFile.seek(offset) + write; flushes buffered data first.
     void write_at(uint64_t offset, std::string_view data);
+    // Moves past size bytes without writing them, leaving a hole that reads as
+    // zeros. Only for a file this sink created, whose unwritten bytes are zeros.
+    void skip(uint64_t size);
+    // RandomAccessFile.setLength: needed after a trailing skip, which writes nothing.
+    void set_length(uint64_t length);
     void close();
     int fd() const { return fd_.get(); } // Borrowed; flush before syncing through a retained handle.
 private:
