@@ -11,6 +11,7 @@
 #include "store/network_config.h"
 #include "store/vm_config.h"
 #include "vm/boot_plan.h"
+#include "vm/crosvm_command.h"
 #include "vm/host_facts.h"
 #include "vm/nic.h"
 #include "build_metadata.h"
@@ -228,7 +229,7 @@ void ExportTask::collect_disks(const Json::Value& vm, const std::set<int>& wante
         if (!item.isObject()) continue;
         if (!all && !wanted.contains(static_cast<int>(i))) continue;
         DiskRef ref{static_cast<int>(i), config::string(item, "path"), config::boolean(item, "readonly"),
-                    config::java_enum(item, "bus", "VIRTIO", disk_buses)};
+                    config::java_enum(item, "bus", "VIRTIO", disk_buses), config::string(item, "options")};
         if (ref.path.empty()) continue;
         ref.path = canonical_path(ref.path);
         tops.push_back(std::move(ref));
@@ -484,6 +485,8 @@ private:
     // Host access found in the packaged configuration, removed unless the request accepts it.
     bool accept_host_access_ = false;
     Json::Value host_access_{Json::arrayValue};
+    // Package contents the import dropped, each with why (disk options a launch would refuse).
+    Json::Value warnings_{Json::arrayValue};
     std::shared_ptr<const void> source_pin_;
     std::unique_ptr<ImportSource> input_;
     std::optional<NetworkConfigService::Snapshot> network_snapshot_;
@@ -643,6 +646,7 @@ TaskCompletion ImportTask::run(TaskControl& control) {
         data["host_access"] = listed_host_access(host_access_);
         data["host_access_count"] = host_access_.size();
         data["host_access_accepted"] = accept_host_access_;
+        if (!warnings_.empty()) data["warnings"] = warnings_;
         emit(data, "done");
         Json::Value result = input_ ? receipt(true) : Json::Value();
         result["vm_id"] = id;
@@ -865,6 +869,15 @@ void ImportTask::remap_disks() {
         auto bus = disk->ref.bus;
         std::transform(bus.begin(), bus.end(), bus.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         item["bus"] = bus;
+        // A package is untrusted: its options pass the filter a launch applies, never around it.
+        std::vector<std::string> dropped;
+        const auto options = vm::disk_options(disk->ref.options, dropped);
+        if (!options.empty()) item["options"] = options;
+        for (const auto& reason : dropped) {
+            const auto warning = basename(*disk->target) + ": " + reason;
+            context_.log("WARN", "VMImportTask: Import " + id_ + ": " + warning);
+            warnings_.append(warning);
+        }
         disks.append(std::move(item));
     }
     vm_["disks"] = std::move(disks);
@@ -962,6 +975,9 @@ void ImportTask::resolve_leases() {
         resolve_lease(nic, Family::ipv4);
         resolve_lease(nic, Family::ipv6);
     }
+    // Exports strip MACs. Each attached NIC gets its own here, which a kept static lease
+    // is keyed by and which spares the guest a new MAC (and lease) at every boot.
+    vm::assign_missing_macs(vm_, random_mac);
 }
 void ImportTask::resolve_lease(Json::Value& nic, Family family) {
     const bool ipv6 = family == Family::ipv6;
@@ -989,8 +1005,6 @@ void ImportTask::resolve_lease(Json::Value& nic, Family family) {
         return;
     }
     lease["offset"] = Json::Int64(resolved);
-    // Exports strip MACs, but a kept static lease is keyed by one.
-    if (config::string(nic, "mac_address").empty()) nic["mac_address"] = random_mac();
 }
 std::string ImportTask::unique_vm_name(const std::string& name) const {
     std::set<std::string> taken;

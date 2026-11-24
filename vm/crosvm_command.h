@@ -199,6 +199,12 @@ inline constexpr const char* kms_card_default = "/dev/dri/card0";
 // std::invalid_argument where the Java start would fail.
 CrosvmLaunch crosvm_command(const Json::Value& config, const CrosvmRun& run, const BootPlan& boot, const HostFacts& host);
 bool crosvm_retained_chain_supported(const Json::Value& capabilities);
+// A disk row's "options" as a launch takes them: the comma-separated
+// key[=value] crosvm disk parameters that pass the launch's filter, trimmed,
+// in order and joined by commas; each dropped one is described in warnings.
+// A vmpkg import keeps only these, so a package cannot carry what a launch
+// would refuse.
+std::string disk_options(const std::string& options, std::vector<std::string>& warnings);
 // PoolPreflight.appliesTo: the configured or preferred hypervisor is Gunyah.
 bool resolves_to_gunyah(const Json::Value& item, const HostFacts& host);
 // What the huge-page preflight budgets beside --mem: GuestPoolSizing.

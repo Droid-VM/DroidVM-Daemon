@@ -177,8 +177,9 @@ void append_disk_option(std::string& arg, std::set<std::string>& keys, const std
     arg += ',';
     arg += option;
 }
-void append_disk_options(std::string& arg, std::set<std::string>& keys, const std::string& options,
-                         std::vector<std::string>& warnings) {
+// The options that pass, trimmed and in order; each dropped one is described in warnings.
+std::vector<std::string> accepted_disk_options(const std::string& options, std::vector<std::string>& warnings) {
+    std::vector<std::string> accepted;
     for (auto option : split(options, ',')) {
         option = trim(option);
         if (option.empty()) continue;
@@ -198,8 +199,13 @@ void append_disk_options(std::string& arg, std::set<std::string>& keys, const st
             warnings.push_back("disk option '" + option + "' dropped: " + why);
             continue;
         }
-        append_disk_option(arg, keys, eq == std::string::npos ? key : key + "=" + value);
+        accepted.push_back(eq == std::string::npos ? key : key + "=" + value);
     }
+    return accepted;
+}
+void append_disk_options(std::string& arg, std::set<std::string>& keys, const std::string& options,
+                         std::vector<std::string>& warnings) {
+    for (const auto& option : accepted_disk_options(options, warnings)) append_disk_option(arg, keys, option);
 }
 // CpuPlacementPlan.formatAffinity: "vcpu=cores:vcpu=cores", ranges compacted.
 std::string format_affinity(const std::map<int32_t, CpuList>& affinity) {
@@ -1372,6 +1378,11 @@ CrosvmLaunch crosvm_command(const Json::Value& config, const CrosvmRun& run, con
     }
     builder.environment(launch);
     return launch;
+}
+std::string disk_options(const std::string& options, std::vector<std::string>& warnings) {
+    std::string joined;
+    for (const auto& option : accepted_disk_options(options, warnings)) joined += (joined.empty() ? "" : ",") + option;
+    return joined;
 }
 bool crosvm_kms_screen(const Json::Value& config) {
     bool kms = false, other = false;

@@ -77,6 +77,8 @@ Json::Value DiskEntry::json() const {
     object["index"] = ref.index;
     object["readonly"] = ref.readonly;
     object["bus"] = ref.bus;
+    // Absent from packages without options, which older readers ignore anyway.
+    if (!ref.options.empty()) object["options"] = ref.options;
     object["path"] = ref.path;
     if (target) {
         object["path"] = *target;
@@ -96,6 +98,7 @@ DiskEntry DiskEntry::parse(const Json::Value& object) {
     entry.ref.path = opt_string(object, "path", "");
     entry.ref.readonly = opt_bool(object, "readonly", false);
     entry.ref.bus = opt_enum(object, "bus", "VIRTIO", disk_buses);
+    entry.ref.options = opt_string(object, "options", "");
     entry.name = opt_string(object, "name", "disk.img");
     entry.format = opt_enum(object, "format", "RAW", disk_formats);
     entry.size = opt_long(object, "size");

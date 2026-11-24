@@ -42,6 +42,8 @@ struct DiskRef {
     std::string path;
     bool readonly = false;
     std::string bus = "VIRTIO";
+    // The slot's crosvm disk options as exported; an import keeps only what a launch would take.
+    std::string options;
 };
 struct DiskEntry {
     static constexpr int index_backing = -1;

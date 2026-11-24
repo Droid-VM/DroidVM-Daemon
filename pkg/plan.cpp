@@ -244,7 +244,7 @@ std::vector<ChainMember> plan_disks(const std::vector<DiskRef>& tops, const Back
 DiskEntry disk_entry(const ChainMember& member) {
     DiskEntry entry;
     if (member.attachment) entry.ref = *member.attachment;
-    else entry.ref = {DiskEntry::index_backing, member.path, true, "VIRTIO"};
+    else entry.ref = {DiskEntry::index_backing, member.path, true, "VIRTIO", {}};
     entry.attached = member.attachment.has_value();
     entry.backing_archive = member.backing_archive;
     entry.name = file_name(entry.ref.path);

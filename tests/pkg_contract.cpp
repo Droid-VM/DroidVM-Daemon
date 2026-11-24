@@ -15,6 +15,8 @@
 #include "services/configuration.h"
 #include "runtime/child.h"
 #include "vm/qemu_command.h"
+#include "vm/crosvm_command.h"
+#include "vm/nic.h"
 #include "store/network_config.h"
 #include "store/vm_config.h"
 #include "common/identity.h"
@@ -293,7 +295,7 @@ Manifest fixture_manifest() {
     manifest.vm["name"] = "vm \"one\"/\xe2\x80\xa8";
     manifest.vm["memory_mb"] = 512;
     DiskEntry disk;
-    disk.ref = {1, "/data/disk.qcow2", false, "VIRTIO"};
+    disk.ref = {1, "/data/disk.qcow2", false, "VIRTIO", {}};
     disk.name = "disk.qcow2";
     disk.format = "QCOW2";
     disk.size = 10;
@@ -327,7 +329,17 @@ void manifest_contract() {
     check(manifest.disks[0].json()["path"] == "/x/y/placed.qcow2" && manifest.disks[0].json()["name"] == "placed.qcow2", "placed entries report their target");
     // Defaults and coercions of older or odd manifests.
     const auto old = DiskEntry::parse(wire::parse(R"({"archive_path":"a","bus":"scsi","format":"weird","size":"12"})"));
-    check(old.name == "disk.img" && old.format == "RAW" && old.ref.bus == "SCSI" && old.size == 12 && old.attached && old.ref.index == 0, "DiskEntry defaults");
+    check(old.name == "disk.img" && old.format == "RAW" && old.ref.bus == "SCSI" && old.size == 12 && old.attached && old.ref.index == 0 &&
+          old.ref.options.empty() && !old.json().isMember("options"), "DiskEntry defaults");
+    // A slot's options are packaged as given; the import filters them (vm::disk_options).
+    manifest.disks[0].ref.options = "sparse=false,path=/data/evil.img";
+    check(manifest.disks[0].json()["options"] == "sparse=false,path=/data/evil.img" &&
+          Manifest::parse(manifest_text(manifest)).disks[0].ref.options == "sparse=false,path=/data/evil.img", "disk options round trip");
+    std::vector<std::string> dropped;
+    check(vm::disk_options(" sparse=false, path=/data/evil.img,o_direct=true,Bad=1, ,block_size=4096,backing_chain=x,flag", dropped) ==
+          "sparse=false,o_direct=true,block_size=4096,flag" && dropped.size() == 3, "disk options keep only what a launch takes");
+    dropped.clear();
+    check(vm::disk_options("", dropped).empty() && vm::disk_options("cache=a/b", dropped).empty() && dropped.size() == 1, "no options, or no path in a value");
     fails("vmpkg manifest is not valid UTF-8", [] { Manifest::parse("{\"vm\":{}, \"x\":\"\xc3\x28\"}"); });
     fails("No value for vm", [] { Manifest::parse(R"({"disks":[],"boots":[],"networks":[]})"); });
     fails("No value for disks", [] { Manifest::parse(R"({"vm":{}})"); });
@@ -699,7 +711,8 @@ void persistent_import(const std::string& fault) {
     });
     auto manifest = fixture_manifest();
     manifest.vm["name"] = "imported";
-    manifest.vm["networks"] = wire::parse(R"([{"pkg_network_ref":"net0","mac_address":"02:00:00:00:00:01","dhcp4_lease":{"enabled":true,"offset":70}}])");
+    manifest.vm["networks"] = wire::parse(R"([{"pkg_network_ref":"net0","mac_address":"02:00:00:00:00:01","dhcp4_lease":{"enabled":true,"offset":70}},
+        {"pkg_network_ref":"net0"}])");
     manifest.disks.clear();
     manifest.boots.clear();
     manifest.compression = Compression::none;
@@ -708,6 +721,7 @@ void persistent_import(const std::string& fault) {
     disk.format = "RAW";
     disk.size = 7;
     disk.ref.index = 0;
+    disk.ref.options = " sparse=false,path=/data/evil.img";
     manifest.disks.push_back(disk);
     manifest.networks.push_back(wire::parse(R"({"schema":2,"id":"00000000-0000-4000-8000-000000000001","name":"import-net","bridge_name":"brimport","uplink_mode":"l3","l3":{"vlans":[{"vlan_id":0,"ipv4":{"cidr":"10.0.0.1/24","dhcp":{"enabled":true}}}]},"pkg_network_ref":"net0"})"));
     PackageSpec spec;
@@ -752,6 +766,17 @@ void persistent_import(const std::string& fault) {
         check(task.state == TaskState::succeeded && vms.exists(caller, task.result["vm_id"].asString()), "success exposes persistent VM");
         const auto first_nic = view->document["vms"][0]["networks"][0];
         check(first_nic["dhcp4_lease"]["enabled"].asBool() && first_nic["dhcp4_lease"]["offset"] == 70, "initial import persists lease");
+        const auto second_mac = view->document["vms"][0]["networks"][1]["mac_address"];
+        check(first_nic["mac_address"] == "02:00:00:00:00:01" && second_mac.isString() && second_mac.asString().size() == 17 &&
+              second_mac.asString().starts_with("02:") && second_mac != first_nic["mac_address"], "a NIC without a MAC gets its own on import");
+        check(view->document["vms"][0]["disks"][0]["options"] == "sparse=false", "packaged disk options pass the launch filter");
+        bool warned = false;
+        for (const auto& frame : events.drain()) {
+            const auto data = wire::parse(std::string_view(frame).substr(4))["data"];
+            if (data["phase"] == "done" && data["warnings"].size() == 1 &&
+                data["warnings"][0].asString().starts_with("disk.img: disk option 'path=/data/evil.img' dropped")) warned = true;
+        }
+        check(warned, "a dropped disk option is reported with the import");
         Json::Value join;
         join["ref"] = "net0"; join["action"] = "join"; join["network_id"] = first_nic["network_id"];
         request["network_plan"] = Json::Value(Json::arrayValue);
@@ -916,8 +941,8 @@ void chain_plan() {
         if (found == parents.end()) return std::nullopt;
         return found->second;
     };
-    std::vector<DiskRef> tops{{0, "/a/top.qcow2", false, "VIRTIO"}, {1, "/c/top.qcow2", true, "SCSI"}, {2, "/b/root.img", false, "VIRTIO"},
-                              {3, "/a/top.qcow2", false, "VIRTIO"}, {4, "", false, "VIRTIO"}};
+    std::vector<DiskRef> tops{{0, "/a/top.qcow2", false, "VIRTIO", "sparse=false"}, {1, "/c/top.qcow2", true, "SCSI", {}},
+                              {2, "/b/root.img", false, "VIRTIO", {}}, {3, "/a/top.qcow2", false, "VIRTIO", {}}, {4, "", false, "VIRTIO", {}}};
     const auto plan = plan_disks(tops, lookup);
     check(plan.size() == 5, "plan size");
     check(plan[0].archive_path == "top.qcow2" && plan[0].backing_archive == "base.qcow2" && plan[0].attachment->index == 0, "first top");
@@ -926,13 +951,15 @@ void chain_plan() {
     check(plan[3].archive_path == "top_1.qcow2" && plan[3].backing_archive == "base.qcow2" && plan[3].attachment->bus == "SCSI", "colliding names");
     check(plan[4].archive_path == "top_2.qcow2" && plan[4].path == "/a/top.qcow2" && plan[4].attachment->index == 3, "same file in two slots");
     const auto entry = disk_entry(plan[1]);
-    check(entry.ref.index == -1 && entry.ref.readonly && !entry.attached && entry.format == "QCOW2" && entry.name == "base.qcow2", "backing entry");
+    check(entry.ref.index == -1 && entry.ref.readonly && !entry.attached && entry.format == "QCOW2" && entry.name == "base.qcow2" &&
+          entry.ref.options.empty(), "backing entry");
+    check(plan[0].attachment->options == "sparse=false" && plan[4].attachment->options.empty(), "a slot's options travel with its attachment");
     parents["/b/root.img"] = "/a/top.qcow2";
-    fails("backing chain of top.qcow2 loops at /a/top.qcow2", [&] { plan_disks({{0, "/a/top.qcow2", false, "VIRTIO"}}, lookup); });
+    fails("backing chain of top.qcow2 loops at /a/top.qcow2", [&] { plan_disks({{0, "/a/top.qcow2", false, "VIRTIO", {}}}, lookup); });
     std::map<std::string, std::string> deep;
     for (int i = 0; i < 70; ++i) deep["/d/" + std::to_string(i)] = "/d/" + std::to_string(i + 1);
     fails("backing chain of 0 is deeper than 64 images", [&] {
-        plan_disks({{0, "/d/0", false, "VIRTIO"}}, [&](const std::string& p) -> std::optional<std::string> { return deep.at(p); });
+        plan_disks({{0, "/d/0", false, "VIRTIO", {}}}, [&](const std::string& p) -> std::optional<std::string> { return deep.at(p); });
     });
 }
 void network_plan() {
@@ -1103,6 +1130,15 @@ void lease_offsets() {
     check(found == std::set<int64_t>{80}, "offsets held on the VLAN, the resolving NIC excluded");
     const auto mac = random_mac();
     check(mac.size() == 17 && mac.starts_with("02:"), "random MAC");
+    // Only NICs on a network and without a MAC get one; the rest stay as they are.
+    auto nics = wire::parse(R"({"networks":[{"network_id":"n1"},{"network_id":"n1","mac_address":"02:aa:bb:cc:dd:ee"},{},{"network_id":""},7]})");
+    check(vm::assign_missing_macs(nics, [] { return std::string("02:00:00:00:00:09"); }) &&
+          nics["networks"][0]["mac_address"] == "02:00:00:00:00:09" && nics["networks"][1]["mac_address"] == "02:aa:bb:cc:dd:ee" &&
+          !nics["networks"][2].isMember("mac_address") && !nics["networks"][3].isMember("mac_address") && nics["networks"][4] == 7, "missing MACs assigned");
+    check(!vm::assign_missing_macs(nics, [] { return std::string("02:00:00:00:00:0a"); }) && nics["networks"][0]["mac_address"] == "02:00:00:00:00:09",
+          "an assigned MAC is kept");
+    Json::Value bare(Json::objectValue);
+    check(!vm::assign_missing_macs(bare, random_mac) && !bare.isMember("networks"), "a VM without NICs is unchanged");
 }
 void json_contract() {
     const auto value = wire::parse(R"({"b":[1,{"x":null}],"a":"q\"/\n","e":[],"o":{},"d":1.5,"w":2.0})");
