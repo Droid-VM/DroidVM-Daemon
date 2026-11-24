@@ -6,6 +6,7 @@
 #include "gnss_port.h"
 #include <algorithm>
 #include <bit>
+#include <cctype>
 #include <climits>
 #include <set>
 #include <stdexcept>
@@ -158,6 +159,47 @@ std::map<int32_t, CpuList> auto_affinity(int64_t vcpus, const std::vector<CpuCor
     int32_t vcpu = 0;
     for (const auto index : chosen) out[vcpu++] = CpuList{index};
     return out;
+}
+// A disk row's "options": extra crosvm disk parameters, comma-separated
+// key[=value] pairs appended after the daemon's own. Only parameters that
+// cannot reach the host are taken: a key of [a-z0-9_-] and a value of
+// [A-Za-z0-9_.:+-] (so no path), and never path or backing-chain, which would
+// replace the retained descriptor and chain the daemon hands crosvm. A key the
+// daemon already set (lock, ro, type) or one given twice keeps its first value.
+std::string disk_option_key(std::string key) {
+    for (auto& c : key) c = c == '_' ? '-' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return key;
+}
+// Appends option unless its key is already in keys; the daemon's own options go through here first.
+void append_disk_option(std::string& arg, std::set<std::string>& keys, const std::string& option) {
+    const auto eq = option.find('=');
+    if (!keys.insert(disk_option_key(option.substr(0, eq))).second) return;
+    arg += ',';
+    arg += option;
+}
+void append_disk_options(std::string& arg, std::set<std::string>& keys, const std::string& options,
+                         std::vector<std::string>& warnings) {
+    for (auto option : split(options, ',')) {
+        option = trim(option);
+        if (option.empty()) continue;
+        const auto eq = option.find('=');
+        const auto key = trim(option.substr(0, eq));
+        const auto value = eq == std::string::npos ? std::string() : trim(option.substr(eq + 1));
+        const char* why = nullptr;
+        if (key.empty() || !std::all_of(key.begin(), key.end(), [](unsigned char c) {
+                return std::islower(c) || std::isdigit(c) || c == '_' || c == '-'; }))
+            why = "the key is not a crosvm disk parameter name";
+        else if (eq != std::string::npos && (value.empty() || !std::all_of(value.begin(), value.end(), [](unsigned char c) {
+                return std::isalnum(c) || c == '_' || c == '.' || c == ':' || c == '+' || c == '-'; })))
+            why = "the value may only hold letters, digits and _ . : + -";
+        else if (const auto normal = disk_option_key(key); normal == "path" || normal == "backing-chain")
+            why = "the daemon sets the disk's file and backing chain itself";
+        if (why) {
+            warnings.push_back("disk option '" + option + "' dropped: " + why);
+            continue;
+        }
+        append_disk_option(arg, keys, eq == std::string::npos ? key : key + "=" + value);
+    }
 }
 // CpuPlacementPlan.formatAffinity: "vcpu=cores:vcpu=cores", ranges compacted.
 std::string format_affinity(const std::map<int32_t, CpuList>& affinity) {
@@ -485,7 +527,7 @@ struct Builder {
         }
         def_protected = "PROTECTED_WITHOUT_FIRMWARE";
     }
-    void disks() {
+    void disks(CrosvmLaunch& launch) {
         if (!present(item, "disks")) return;
         for (const auto* disk : items(item["disks"])) {
             auto path = string(*disk, "path", "");
@@ -514,22 +556,27 @@ struct Builder {
                 path = "/proc/self/fd/" + std::to_string(found->second);
             }
             auto arg = crosvm_option_value(path) + backing;
+            std::set<std::string> keys{"path"};
+            if (!backing.empty()) keys.insert("backing-chain");
             if (bus == "SCSI") {
-                arg += ",lock=false";
-                if (readonly) arg += ",ro=true";
+                append_disk_option(arg, keys, "lock=false");
+                if (readonly) append_disk_option(arg, keys, "ro=true");
                 args.push_back("--scsi-block");
             } else if (bus == "PMEM") {
-                if (readonly) arg += ",ro=true";
+                if (readonly) append_disk_option(arg, keys, "ro=true");
                 args.push_back("--pmem");
             } else if (bus == "CDROM") {
                 args.push_back("--scsi-block");
-                arg += ",ro=true,type=cdrom,lock=false";
+                append_disk_option(arg, keys, "ro=true");
+                append_disk_option(arg, keys, "type=cdrom");
+                append_disk_option(arg, keys, "lock=false");
             } else if (bus == "VIRTIO") {
-                arg += ",lock=false";
-                if (readonly) arg += ",ro=true";
+                append_disk_option(arg, keys, "lock=false");
+                if (readonly) append_disk_option(arg, keys, "ro=true");
                 // A disk is the one virtio device crosvm moves to MMIO one at a time.
                 args.push_back(mmio_for("block") ? "--virtio-mmio-block" : "--block");
             } else continue;
+            append_disk_options(arg, keys, string(*disk, "options", ""), launch.warnings);
             args.push_back(arg);
         }
     }
@@ -1227,7 +1274,7 @@ struct Builder {
         if (!boot.cmdline.empty()) { args.push_back("--params"); args.push_back(boot.cmdline); }
         if (run.control_socket_path) { args.push_back("--socket"); args.push_back(*run.control_socket_path); }
         if (host.soc_name) { args.push_back("--smbios"); args.push_back("processor-version=" + *host.soc_name); }
-        disks();
+        disks(launch);
         networks();
         shared_dirs();
         gpu(*hypervisor == "GUNYAH");
