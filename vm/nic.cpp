@@ -156,4 +156,14 @@ Json::Value sanitize_nic(const Json::Value& nic, const Json::Value& network, std
     }
     return copy;
 }
+bool assign_missing_macs(Json::Value& vm, const std::function<std::string()>& mint) {
+    if (!config::member(vm, "networks").isArray()) return false;
+    bool changed = false;
+    for (auto& nic : vm["networks"]) {
+        if (!nic.isObject() || config::string(nic, "network_id").empty() || !config::string(nic, "mac_address").empty()) continue;
+        nic["mac_address"] = mint();
+        changed = true;
+    }
+    return changed;
+}
 }

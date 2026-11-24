@@ -30,6 +30,10 @@ public:
         std::function<Snapshot(const CallContext&, const Snapshot&)> confirm_durable;
         std::function<bool(const Json::Value&)> protection_override_supported;
         std::function<bool(const CallContext&, const ConfiguredVmStart&, const Json::Value&)> start;
+        // Optional: completes what the VM's definition leaves to each start (a
+        // NIC's MAC) and persists it under the observed revision. Returns the
+        // snapshot to start from: the observed one when nothing was written.
+        std::function<Snapshot(const CallContext&, const Snapshot&, const std::string& vm_id)> settle;
     };
     // Production binding: reuse the coordinated config and live inventory.
     VmLifecycleService(VmConfigService& config, VmService& runtime);

@@ -13,10 +13,12 @@ template<class Function> void rejects(ErrorCode code, Function function) {
 }
 struct Fixture {
     std::shared_ptr<VmConfigSnapshot> current = std::make_shared<VmConfigSnapshot>();
-    size_t reads = 0, confirmations = 0, starts = 0;
+    size_t reads = 0, confirmations = 0, starts = 0, settles = 0;
     bool admit = true, protection = false, confirm = true, throw_start = false, confirm_conflict = false;
+    bool settle_mac = false, settle_uncertain = false;
     ConfiguredVmStart seen;
     Json::Value definition;
+    std::string settled_id;
     VmLifecycleService service{VmLifecycleService::Dependencies{
         [this](const CallContext& caller) -> VmLifecycleService::Snapshot {
             require(caller.principal == browser.principal); ++reads; return current;
@@ -33,6 +35,15 @@ struct Fixture {
             require(caller.principal == browser.principal); ++starts; seen = request; definition = row;
             if (throw_start) throw std::runtime_error("unknown runtime outcome");
             return admit;
+        },
+        [this](const CallContext& caller, const VmLifecycleService::Snapshot& observed, const std::string& id) -> VmLifecycleService::Snapshot {
+            require(caller.principal == browser.principal && observed == current); ++settles; settled_id = id;
+            if (settle_uncertain) throw ServiceError(ErrorCode::commit_uncertain, "VM configuration installed; durability could not be confirmed");
+            if (!settle_mac) return observed;
+            auto next = std::make_shared<VmConfigSnapshot>(*observed);
+            next->document["vms"][0]["networks"][0]["mac_address"] = "02:12:34:56:78:9a";
+            next->revision = "settled-revision"; next->durability_uncertain = false;
+            current = next; return next;
         }
     }};
     Fixture() {
@@ -74,7 +85,25 @@ int main() {
         test("changed revision never causes a silent reload rebase or start", [] {
             Fixture f; f.current->revision = "newer"; f.current->durability_uncertain = true;
             rejects(ErrorCode::conflict, [&] { f.service.start(browser, f.request()); });
-            require(f.reads == 1 && f.confirmations == 0 && f.starts == 0);
+            require(f.reads == 1 && f.confirmations == 0 && f.starts == 0 && f.settles == 0);
+        });
+        test("a definition the start completes is persisted first and started from its revision", [] {
+            Fixture f; f.settle_mac = true; f.current->durability_uncertain = true;
+            f.current->document["vms"][0]["networks"][0]["network_id"] = "net-a";
+            const auto result = f.service.start(browser, f.request());
+            require(result.revision == "observed-revision" && result.durable_revision == "settled-revision");
+            require(f.settles == 1 && f.settled_id == "vm-a" && f.confirmations == 0 && f.starts == 1);
+            require(f.definition == f.current->document["vms"][0] && f.definition["networks"][0]["mac_address"] == "02:12:34:56:78:9a");
+        });
+        test("an unchanged definition keeps its revision and durability rules", [] {
+            Fixture f; f.current->durability_uncertain = true;
+            const auto result = f.service.start(browser, f.request());
+            require(result.durable_revision == "confirmed-revision" && f.settles == 1 && f.confirmations == 1 && f.starts == 1);
+        });
+        test("an uncertain settling write never launches", [] {
+            Fixture f; f.settle_uncertain = true;
+            rejects(ErrorCode::commit_uncertain, [&] { f.service.start(browser, f.request()); });
+            require(f.settles == 1 && f.confirmations == 0 && f.starts == 0);
         });
         test("durability confirmation keeps the observed document and reports both revisions", [] {
             Fixture f; f.current->durability_uncertain = true; const auto document = f.current->document;
@@ -99,7 +128,7 @@ int main() {
             rejects(ErrorCode::invalid_argument, [&] { f.service.start(browser, request); });
             request = f.request(); request.revision.clear();
             rejects(ErrorCode::invalid_argument, [&] { f.service.start(browser, request); });
-            require(f.reads == 0 && f.starts == 0 && f.confirmations == 0);
+            require(f.reads == 0 && f.starts == 0 && f.confirmations == 0 && f.settles == 0);
         });
         test("missing target and unsupported protection override cannot reach runtime", [] {
             Fixture f; auto request = f.request(); request.vm_id = "missing";

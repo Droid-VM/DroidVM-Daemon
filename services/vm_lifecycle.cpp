@@ -15,6 +15,11 @@ ConfiguredVmStartAdmission VmLifecycleService::start(const CallContext& caller, 
     auto snapshot = dependencies_.snapshot(caller);
     if (!snapshot || !snapshot->document["vms"].isArray()) throw ServiceError(ErrorCode::unavailable, "VM configuration unavailable");
     if (snapshot->revision != request.revision) throw ServiceError(ErrorCode::conflict, "VM configuration changed; reload before starting");
+    if (dependencies_.settle) {
+        // A settled definition is a new revision, reported below as the durable one.
+        snapshot = dependencies_.settle(caller, snapshot, request.vm_id);
+        if (!snapshot || !snapshot->document["vms"].isArray()) throw ServiceError(ErrorCode::unavailable, "VM configuration unavailable");
+    }
     if (snapshot->durability_uncertain) {
         // Sync precisely the observed document. A newer revision is a conflict,
         // never an instruction to silently reload and start another definition.
