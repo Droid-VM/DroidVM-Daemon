@@ -11,6 +11,7 @@
 #include "store/network_config.h"
 #include "store/vm_config.h"
 #include "vm/boot_plan.h"
+#include "vm/host_facts.h"
 #include "vm/nic.h"
 #include "build_metadata.h"
 #include "common/identity.h"
@@ -707,6 +708,9 @@ void ImportTask::unpack() {
     owned_directory_->verify();
     remap_disks();
     remap_boots();
+    // A package made for any phone names no cores; one that wants its vCPUs pinned
+    // (cpu_pin_auto) gets this phone's here, where the editor shows them.
+    vm::resolve_auto_pin(vm_, vm::cpu_cores());
     // A package is untrusted input and the VM runs as root. Options that reach the host
     // (shared host directories, environment, raw VMM arguments, host serial paths, boot files
     // that neither came with the package nor with the app) stay only when the request accepts

@@ -134,6 +134,41 @@ std::map<int32_t, CpuList> parse_affinity(const std::string& spec) {
     }
     return out;
 }
+// CpuPlacementPlan.autoAffinity (cpu_pin_auto): one host core per vCPU on this
+// phone. The vcpus strongest cores (capacity, then maximum frequency, then the
+// higher index), leaving cpu0 and cpu1 to Android while the rest are enough,
+// given out in ascending core order so vCPU 0 gets the weakest. Empty (no
+// pinning) when the phone has fewer cores than vCPUs. For a guest that must
+// not float: an XNU guest on Gunyah flushes some TLB entries on the current
+// physical core only, so a vCPU the hypervisor moves leaves stale ones behind.
+std::map<int32_t, CpuList> auto_affinity(int64_t vcpus, const std::vector<CpuCore>& cores) {
+    std::map<int32_t, CpuList> out;
+    const auto count = static_cast<int64_t>(cores.size());
+    if (vcpus < 1 || count < vcpus) return out;
+    std::vector<CpuCore> pool;
+    for (const auto& core : cores)
+        if (core.index > 1 || count - 2 < vcpus) pool.push_back(core);
+    std::sort(pool.begin(), pool.end(), [](const CpuCore& a, const CpuCore& b) {
+        if (a.capacity != b.capacity) return a.capacity > b.capacity;
+        if (a.max_frequency_khz != b.max_frequency_khz) return a.max_frequency_khz > b.max_frequency_khz;
+        return a.index > b.index;
+    });
+    std::set<int32_t> chosen;
+    for (int64_t i = 0; i < vcpus; ++i) chosen.insert(pool[static_cast<size_t>(i)].index);
+    int32_t vcpu = 0;
+    for (const auto index : chosen) out[vcpu++] = CpuList{index};
+    return out;
+}
+// CpuPlacementPlan.formatAffinity: "vcpu=cores:vcpu=cores", ranges compacted.
+std::string format_affinity(const std::map<int32_t, CpuList>& affinity) {
+    std::string text;
+    for (const auto& [vcpu, hosts] : affinity) {
+        if (hosts.empty()) continue;
+        if (!text.empty()) text += ':';
+        text += decimal(vcpu) + "=" + compact_ranges(hosts);
+    }
+    return text;
+}
 std::map<int32_t, int64_t> parse_capacity(const std::string& spec) {
     std::map<int32_t, int64_t> out;
     for (auto pair : split(spec, ',')) {
@@ -169,7 +204,12 @@ bool perf_requests_fit(const std::map<int32_t, CpuList>& affinity, int64_t vcpus
     return true;
 }
 void cpu_placement(const Json::Value& item, const HostFacts& host, std::vector<std::string>& args) {
-    const auto affinity = parse_affinity(string(item, "cpu_affinity", ""));
+    auto affinity = parse_affinity(string(item, "cpu_affinity", ""));
+    // CpuPlacementPlan.of: with no affinity of its own, cpu_pin_auto still pins
+    // one core per vCPU, chosen on this phone; capacity, clusters and the
+    // virtual cpufreq then follow as for any pinned VM.
+    if (affinity.empty() && boolean(item, "cpu_pin_auto", false))
+        affinity = auto_affinity(std::max<int64_t>(integer(item, "cpu_count", 1), 1), host.cpu_cores);
     if (affinity.empty()) return;
     std::map<int32_t, int64_t> capacity;
     std::vector<CpuList> clusters;
@@ -202,12 +242,7 @@ void cpu_placement(const Json::Value& item, const HostFacts& host, std::vector<s
             if (!members.empty()) clusters.push_back(std::move(members));
         }
     }
-    std::string text;
-    for (const auto& [vcpu, hosts] : affinity) {
-        if (hosts.empty()) continue;
-        if (!text.empty()) text += ':';
-        text += decimal(vcpu) + "=" + compact_ranges(hosts);
-    }
+    auto text = format_affinity(affinity);
     args.push_back("--cpu-affinity");
     args.push_back(text);
     if (!capacity.empty()) {
@@ -1318,6 +1353,22 @@ int64_t boot_media_guest_mb(const Json::Value& item) {
 }
 }
 namespace droidvm::vm {
+bool resolve_auto_pin(Json::Value& vm, const std::vector<CpuCore>& cores) {
+    if (!vm.isObject() || !command::boolean(vm, "cpu_pin_auto", false)) return false;
+    std::map<int32_t, CpuList> own;
+    try {
+        own = parse_affinity(command::string(vm, "cpu_affinity", ""));
+    } catch (const std::exception&) {
+        return false; // an affinity too large to read is the user's; leave the VM as it came
+    }
+    if (own.empty()) {
+        const auto affinity = auto_affinity(std::max<int64_t>(command::integer(vm, "cpu_count", 1), 1), cores);
+        if (affinity.empty()) return false; // too few cores here: pinned at launch, or floats
+        vm["cpu_affinity"] = format_affinity(affinity);
+    }
+    vm.removeMember("cpu_pin_auto");
+    return true;
+}
 std::string parse_vmm_log_level(const std::string& raw) {
     const auto refuse = [&](const std::string& value, const std::string& why) {
         return std::invalid_argument(std::string(vmm_log_level_key) + " '" + value + "' is not a crosvm --log-level filter: " + why);

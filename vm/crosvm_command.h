@@ -229,4 +229,12 @@ std::string parse_vmm_log_level(const std::string& raw);
 std::optional<std::string> vmm_log_level(const Json::Value& item);
 // VMScreenConfig.getTransportCap().getToken() for vm_vnc_info.
 std::string screen_transport_cap(const Json::Value& config, const std::string& id);
+// CpuPlacementPlan.resolveAutoPin: a VM arriving on this phone (a vmpkg import)
+// with cpu_pin_auto and no cpu_affinity of its own gets the cores the launch
+// would pick here (one per vCPU, see cpu_placement) as its cpu_affinity, which
+// the editor shows, and the flag goes. Left as it is when the phone has fewer
+// cores than vCPUs (it then floats, as at launch) or the VM did not ask; an
+// affinity it already has is kept and only the flag is dropped. True when vm
+// changed.
+bool resolve_auto_pin(Json::Value& vm, const std::vector<CpuCore>& cores);
 }
