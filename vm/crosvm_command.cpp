@@ -449,6 +449,11 @@ struct Builder {
     std::vector<std::string> args;
     bool gunyah = false;
     std::string vm_id() const { return config::uuid(item); }
+    // XRING O1: a Mali GPU, and guests run through XHEE behind /dev/kvm. Two things follow for
+    // venus there. The Mali Vulkan driver has no nullDescriptor, so zink cannot run on it and
+    // a guest's GL has to stay with virgl; and XHEE maps a guest's memory once, when it starts,
+    // so venus' transport buffers have to come from a pool that is part of that memory.
+    bool xring_o1() const { return host.soc_name && *host.soc_name == "O1"; }
     // VirtioTransport.fromItem: how the guest finds its virtio devices. A
     // config without the key is a PCI VM, what crosvm does with no flag.
     bool mmio() const { return java_enum(item, "virtio_transport", "PCI", virtio_transports) == "MMIO"; }
@@ -483,7 +488,28 @@ struct Builder {
     void strace(CrosvmLaunch& launch) { launch.strace_dir = strace_args(item, host, args); }
     void hypervisor_args(const std::string& hypervisor, std::string& def_protected, CrosvmLaunch& launch) {
         args.push_back("--hypervisor");
-        if (hypervisor == "KVM") { args.push_back("kvm"); return; }
+        if (hypervisor == "KVM") {
+            args.push_back("kvm");
+            if (xring_o1()) {
+                // One --pre-alloc for the whole VM (argh rejects a repeated option): venus'
+                // transport pool, and with the VPU switch on the media_host pool the codecs
+                // and cameras serve their buffers from, as on Gunyah. No media_guest pool:
+                // the host reads this guest's memory.
+                std::string pre_alloc;
+                if (has_gpu_device(item) && java_enum(item, "gpu_backend", "NONE", gpu_backends) == "GPU_VIRGLRENDERER" &&
+                    gpu_mode(item) == "VULKAN")
+                    pre_alloc = "venus-host-mb=" + decimal(integer(item, "gpu_venus_pool_mb", 256));
+                if (const auto vpu = vpu_plan(item, host); vpu.enabled) {
+                    if (!pre_alloc.empty()) pre_alloc += ',';
+                    pre_alloc += "media-host-mb=" + decimal(vpu.host_pool_mb);
+                }
+                if (!pre_alloc.empty()) {
+                    args.push_back("--pre-alloc");
+                    args.push_back(pre_alloc);
+                }
+            }
+            return;
+        }
         if (hypervisor == "GENIEZONE") { args.push_back("geniezone"); return; }
         if (hypervisor != "GUNYAH") throw std::invalid_argument("Unsupported hypervisor: " + hypervisor);
         const bool has_gpu = has_gpu_device(item);
@@ -648,7 +674,8 @@ struct Builder {
             } else if (gpu_mode(item) == "NATIVE") {
                 arg += ",context-types=drm,vulkan=false,egl=true,gles=true,udmabuf=true,pci-bar-size=" + bar;
             } else if (gpu_mode(item) == "VULKAN") {
-                arg += ",context-types=venus,vulkan=true,egl=true,gles=true,udmabuf=true,pci-bar-size=" + bar;
+                arg += std::string(",context-types=") + (xring_o1() ? "virgl2:venus" : "venus") +
+                    ",vulkan=true,egl=true,gles=true,udmabuf=true,pci-bar-size=" + bar;
             } else {
                 arg += ",vulkan=" + java_bool(api == "VULKAN");
                 if (api == "EGL") arg += ",egl=true";
@@ -1006,7 +1033,7 @@ struct Builder {
                 const char* skipped = nullptr;
                 if (!host.crosvm_media_camera) skipped = "peripheral virtio_camera skipped: this crosvm has no virtio-media camera device";
                 else if (!vpu_plan(item, host).enabled) skipped = "peripheral virtio_camera skipped: the camera needs this VM's video acceleration (VPU) switch, and it is off";
-                else if (!gunyah) skipped = "peripheral virtio_camera skipped: it serves buffers from the media_host pool, which only a Gunyah VM is passed";
+                else if (!gunyah && !xring_o1()) skipped = "peripheral virtio_camera skipped: it serves buffers from the media_host pool, which only a Gunyah VM is passed";
                 else if (host.app_uid <= 0) skipped = "cannot resolve app uid; camera device skipped";
                 if (skipped) { launch.warnings.push_back(skipped); continue; }
                 args.push_back("--virtio-media");
@@ -1069,7 +1096,7 @@ struct Builder {
     // a virtio-media device without it, so KVM/GenieZone get none.
     void codec_devices(CrosvmLaunch& launch) {
         if (!vpu_plan(item, host).enabled || !boolean(item, "vpu_codec_enabled", true)) return;
-        if (!gunyah) {
+        if (!gunyah && !xring_o1()) {
             launch.warnings.push_back("codec devices skipped: they serve buffers from the media_host pool, which only a Gunyah VM is passed");
             return;
         }
@@ -1326,7 +1353,8 @@ struct Builder {
             if (gfxstream || venus) {
                 if (gfxstream) env.emplace_back("GFXSTREAM_DEVICE_LOCAL_MEMORY_TYPE", "1");
                 const auto api = java_enum(item, "gpu_api", "NONE", gpu_apis);
-                if (api != "VULKAN_SYSTEM" && api != "VULKAN_PANVK" && host.turnip_exists) env.emplace_back("ANDROID_EMU_VK_LOADER_PATH", turnip);
+                if (api != "VULKAN_SYSTEM" && api != "VULKAN_PANVK" && host.turnip_exists && !xring_o1())
+                    env.emplace_back("ANDROID_EMU_VK_LOADER_PATH", turnip);
                 launch.udmabuf_limit_mb = integer(item, "gpu_udmabuf_limit_mb", 4096);
             }
         }
@@ -1419,7 +1447,9 @@ int64_t boot_guest_prealloc_mb(const Json::Value& item) {
     return mb + std::max<int64_t>(std::min<int64_t>(integer(item, "gpu_guest_prealloc_mb", pool), pool), 0);
 }
 bool virtio_camera_attached(const Json::Value& item, const HostFacts& host) {
-    return host.crosvm_media_camera && vpu_plan(item, host).enabled && resolves_to_gunyah(item, host) && host.app_uid > 0;
+    // On the XRING O1 the media_host pool is passed to a KVM VM as well (hypervisor_args).
+    const bool pool = resolves_to_gunyah(item, host) || (host.soc_name && *host.soc_name == "O1");
+    return host.crosvm_media_camera && vpu_plan(item, host).enabled && pool && host.app_uid > 0;
 }
 int64_t boot_media_guest_mb(const Json::Value& item) {
     if (!boolean(item, "vpu_enabled", false)) return 0;
