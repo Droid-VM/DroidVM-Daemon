@@ -2066,6 +2066,73 @@ void revisioned_batch_adapter() {
     assert_error(dispatcher.execute(session, "vm_config_status", {}), "UNAUTHENTICATED");
 }
 }
+void xring_o1_launch_contract() {
+    // O1 runs on KVM (the XHEE shim's /dev/kvm) and is told apart by host.soc_name alone --
+    // crosvm_command's xring_o1(). Every rule checked below fires on that one fact, so that
+    // one fact is what this test sets.
+    Json::Value config;
+    config["id"] = random_id(true); config["name"] = "xring-o1";
+    config["hypervisor"] = "KVM";
+    config["gpu_backend"] = "GPU_VIRGLRENDERER";
+    config["gpu_mode"] = "VULKAN";
+    auto& screen = config["screens"]["gpu-0"];
+    screen["enabled"] = true; screen["exporter"] = "VNC";
+    screen["transport_cap"] = "gpu";
+    screen["vnc"]["host"] = "127.0.0.1"; screen["vnc"]["port"] = 5901;
+    vm::HostFacts host;
+    host.has_kvm = true;
+    host.soc_name = "O1";
+    host.turnip_exists = true;
+    host.system_vulkan_hal = "/vendor/lib64/hw/vulkan.mali.so";
+    const auto env_of = [](const vm::CrosvmLaunch& launch, const std::string& key) {
+        std::string value;
+        for (const auto& [k, v] : launch.env) if (k == key) value = v; // later keys win
+        return value;
+    };
+    const auto arg_after = [](const vm::CrosvmLaunch& launch, const std::string& flag) {
+        for (size_t i = 0; i + 1 < launch.argv.size(); ++i) if (launch.argv[i] == flag) return launch.argv[i + 1];
+        return std::string();
+    };
+    auto launch = vm::crosvm_command(config, {}, {}, host);
+    check(arg_after(launch, "--hypervisor") == "kvm", "O1 launches on KVM");
+    check(arg_after(launch, "--smbios") == "processor-version=O1", "the SoC name reaches the guest's SMBIOS");
+    // venus on O1 runs beside virgl2 rather than alone: the guest's GL path stays on virgl.
+    bool venus_with_virgl = false;
+    for (const auto& arg : launch.argv)
+        venus_with_virgl = venus_with_virgl || arg.find("context-types=virgl2:venus") != std::string::npos;
+    check(venus_with_virgl, "O1 exposes venus beside virgl2");
+    // turnip is Mesa's Adreno driver and O1 is Mali: neither the render ICD nor the display
+    // blit may be pointed at it, whatever the config and the host facts say.
+    check(env_of(launch, "ANDROID_EMU_VK_LOADER_PATH").empty(), "no Adreno ICD for venus on O1");
+    check(env_of(launch, "CROSVM_DISPLAY_VULKAN_LIBRARY") == *host.system_vulkan_hal,
+        "a blit defaulting to turnip is read as the SoC's own Vulkan on O1");
+    config["display_blit_provider"] = "TURNIP";
+    launch = vm::crosvm_command(config, {}, {}, host);
+    check(env_of(launch, "CROSVM_DISPLAY_VULKAN_LIBRARY") == *host.system_vulkan_hal,
+        "an explicitly stored turnip blit is redirected the same way");
+    host.system_vulkan_hal.reset();
+    launch = vm::crosvm_command(config, {}, {}, host);
+    check(env_of(launch, "CROSVM_DISPLAY_VULKAN_LIBRARY").empty() && env_of(launch, "GPU_DISPLAY_COPY_MODE").empty(),
+        "with no system Vulkan the blit library is left unset rather than pointed at turnip");
+    host.system_vulkan_hal = "/vendor/lib64/hw/vulkan.mali.so";
+    // The venus transport pool: pre-allocated when the VM asks for one, not mentioned at all
+    // when it asks for none. venus-host-mb=0 is a reservation request of zero bytes, which
+    // crosvm refuses, and it would take the whole command line down with it.
+    config["gpu_venus_pool_mb"] = 384;
+    launch = vm::crosvm_command(config, {}, {}, host);
+    check(arg_after(launch, "--pre-alloc") == "venus-host-mb=384", "the venus pool is pre-allocated");
+    config["gpu_venus_pool_mb"] = 0;
+    launch = vm::crosvm_command(config, {}, {}, host);
+    for (const auto& arg : launch.argv)
+        check(arg.find("venus-host-mb") == std::string::npos, "a zero venus pool emits no reservation");
+    // And none of it fires without that SoC name: the same config on another phone keeps the
+    // bundled Adreno ICD and the stock blit.
+    host.soc_name = "SM8650";
+    launch = vm::crosvm_command(config, {}, {}, host);
+    check(!env_of(launch, "ANDROID_EMU_VK_LOADER_PATH").empty(), "elsewhere venus still gets the bundled turnip");
+    check(env_of(launch, "CROSVM_DISPLAY_VULKAN_LIBRARY").find("freedreno") != std::string::npos,
+        "elsewhere a turnip blit stays turnip");
+}
 int main() {
     if (std::getenv("DROIDVM_TEST_CROSVM"))
         return run({{"crosvm_disk_capability_process", crosvm_disk_capability_process}});
@@ -2128,5 +2195,6 @@ int main() {
         {"configured_start_adapter", configured_start_adapter},
         {"persistent_busy_and_unchanged", persistent_busy_and_unchanged},
         {"persistent_publication_and_writers", persistent_publication_and_writers},
-        {"revisioned_batch_adapter", revisioned_batch_adapter}});
+        {"revisioned_batch_adapter", revisioned_batch_adapter},
+        {"xring_o1_launch_contract", xring_o1_launch_contract}});
 }

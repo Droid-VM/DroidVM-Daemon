@@ -497,8 +497,14 @@ struct Builder {
                 // the host reads this guest's memory.
                 std::string pre_alloc;
                 if (has_gpu_device(item) && java_enum(item, "gpu_backend", "NONE", gpu_backends) == "GPU_VIRGLRENDERER" &&
-                    gpu_mode(item) == "VULKAN")
-                    pre_alloc = "venus-host-mb=" + decimal(integer(item, "gpu_venus_pool_mb", 256));
+                    gpu_mode(item) == "VULKAN") {
+                    // Guarded like the Gunyah pools below: a zero pool is a VM that asked for
+                    // no pre-allocation, and venus-host-mb=0 is not the same thing -- crosvm
+                    // reads it as a reservation request of zero bytes and refuses it, taking
+                    // the whole command line down with it.
+                    if (const auto pool = integer(item, "gpu_venus_pool_mb", 256); pool > 0)
+                        pre_alloc = "venus-host-mb=" + decimal(pool);
+                }
                 if (const auto vpu = vpu_plan(item, host); vpu.enabled) {
                     if (!pre_alloc.empty()) pre_alloc += ',';
                     pre_alloc += "media-host-mb=" + decimal(vpu.host_pool_mb);
@@ -1364,7 +1370,14 @@ struct Builder {
             launch.udmabuf_limit_mb = integer(item, "gpu_udmabuf_limit_mb", 4096);
         // applyDisplayBlitEnv
         if (has_gpu_blit_binding(item)) {
-            const auto provider = java_enum(item, "display_blit_provider", "TURNIP", blit_providers);
+            auto provider = java_enum(item, "display_blit_provider", "TURNIP", blit_providers);
+            // "TURNIP" is also what a VM with no stored choice reads as, and turnip is Mesa's
+            // Adreno driver: on O1 (Mali) it cannot open the device, so handing it to crosvm as
+            // the blit's ICD buys a failed dlopen instead of a GPU copy. Read it as the SoC's
+            // own Vulkan, which is the rule the render ICD above already follows -- and when
+            // there is no system HAL either, the branch below leaves the variable unset and
+            // crosvm falls back on its own.
+            if (provider == "TURNIP" && xring_o1()) provider = "SYSTEM";
             if (provider == "TURNIP") {
                 if (host.turnip_exists) env.emplace_back("CROSVM_DISPLAY_VULKAN_LIBRARY", turnip);
             } else if (provider == "SYSTEM") {
