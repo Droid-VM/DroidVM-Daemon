@@ -1413,7 +1413,11 @@ std::string screen_transport_cap(const Json::Value& config, const std::string& i
     return transport_cap(*screen);
 }
 int64_t boot_guest_prealloc_mb(const Json::Value& item) {
-    int64_t mb = boot_media_guest_mb(item);
+    // Budget 64 MiB (32 x 2 MiB hugepages) of dynamic headroom for Gunyah-shared
+    // boot regions allocated outside --mem (e.g. PCI BAR4 linear boot framebuffer),
+    // regardless of guest OS, so Pool Size = 0 GiB dynamic CMA mode works cleanly.
+    constexpr int64_t boot_shared_headroom_mb = 64;
+    int64_t mb = boot_media_guest_mb(item) + boot_shared_headroom_mb;
     const auto pool = boot_guest_pool_mb(item);
     if (pool <= 0) return mb;
     return mb + std::max<int64_t>(std::min<int64_t>(integer(item, "gpu_guest_prealloc_mb", pool), pool), 0);
