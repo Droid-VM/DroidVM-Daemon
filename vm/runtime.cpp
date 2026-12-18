@@ -139,6 +139,35 @@ void write_quiet(const std::string& path, const std::string& value) {
     while (write(fd, text.data(), text.size()) < 0 && errno == EINTR) {}
     close(fd);
 }
+bool write_pid(const std::string& path, pid_t pid) {
+    int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    const auto text = std::to_string(pid);
+    ssize_t written;
+    while ((written = write(fd, text.data(), text.size())) < 0 && errno == EINTR) {}
+    close(fd);
+    return written == static_cast<ssize_t>(text.size());
+}
+// The daemon may sit in Android's background/system-background groups, and a
+// forked VMM inherits them: little cores only, throttled cpu.shares. Move the
+// gated child (one thread, before exec) into top-app, else foreground, in each
+// v1 hierarchy Android mounts. crosvm's own --gpu-cgroup-path moves its GPU
+// threads afterwards, so that still wins for those. Best effort; returns what
+// stuck, for the log.
+std::string promote_to_foreground(pid_t pid) {
+    std::string placed;
+    for (const char* root : {"/dev/cpuset", "/dev/cpuctl", "/dev/stune"}) {
+        for (const char* group : {"top-app", "foreground"}) {
+            const auto base = std::string(root) + "/" + group;
+            if (write_pid(base + "/cgroup.procs", pid) || write_pid(base + "/tasks", pid)) {
+                if (!placed.empty()) placed += ", ";
+                placed += base;
+                break;
+            }
+        }
+    }
+    return placed;
+}
 bool port_available(int port) {
     Fd socket_fd(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
     if (socket_fd.get() < 0) return false;
@@ -1187,6 +1216,17 @@ bool VmRuntime::spawn(const std::vector<std::string>& argv, const std::vector<st
             lease->verify();
             if (before_exec) before_exec(pid);
             lease->verify();
+        };
+    }
+    {
+        // Wraps last so the move happens while exec is still gated, whatever
+        // else the hook does: every crosvm/QEMU thread is born in the new group.
+        auto before_exec = std::move(options.before_exec);
+        options.before_exec = [this, label, before_exec = std::move(before_exec)](pid_t pid) {
+            if (before_exec) before_exec(pid);
+            const auto placed = promote_to_foreground(pid);
+            if (placed.empty()) context_.warn(std::string("Could not move ") + label + " out of the daemon's cgroups");
+            else context_.info(std::string("Moved ") + label + " to " + placed);
         };
     }
     try {
