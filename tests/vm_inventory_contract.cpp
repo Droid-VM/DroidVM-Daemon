@@ -82,6 +82,41 @@ void webrtc_launch_arguments() {
     screen["webrtc"]["token_auth"] = true; screen["webrtc"]["token"] = "bad token";
     try { (void)vm::crosvm_command(config, {}, {}, host); throw std::runtime_error("unsafe token accepted"); } catch (const std::invalid_argument&) {}
 }
+// A native display with a network viewer beside it: one service, one listener, each edge with
+// its own ceiling; the mirror is ignored beside anything but the native display.
+void mirror_launch_arguments() {
+    Json::Value config;
+    config["id"] = random_id(true); config["name"] = "mirror-contract";
+    config["gpu_backend"] = "GPU_2D";
+    auto& screen = config["screens"]["gpu-0"];
+    screen["enabled"] = true; screen["exporter"] = "native"; screen["input_enabled"] = true;
+    screen["transport_cap"] = "cpu";
+    screen["mirror"] = "vnc"; screen["mirror_transport_cap"] = "gpu";
+    screen["vnc"]["port"] = 5901;
+    config["screens"]["simplefb"]["enabled"] = false;
+    vm::HostFacts host; host.has_kvm = true;
+    auto launch = vm::crosvm_command(config, {}, {}, host);
+    auto has = [&](const std::string& flag, const std::string& prefix, const std::string& suffix) {
+        for (size_t i = 0; i + 1 < launch.argv.size(); ++i)
+            if (launch.argv[i] == flag && launch.argv[i + 1].starts_with(prefix) && launch.argv[i + 1].ends_with(suffix)) return true;
+        return false;
+    };
+    check(has("--android-display-service", "name=droidvm_disp_", ",screen=gpu-0,transport-cap=cpu"), "native presenter keeps its own ceiling");
+    check(has("--vnc-server", "port=5901,", ",screen=gpu-0,transport-cap=gpu"), "mirror VNC listener with the mirror's ceiling");
+    check(launch.vnc_endpoints.size() == 1 && launch.vnc_endpoints[0].port == 5901, "mirror listener recorded for the console");
+    check(launch.input_bridge, "native input bridge kept beside the mirror");
+    check(vm::screen_transport_cap(config, "gpu-0") == "gpu", "VNC info reports the network edge's ceiling");
+    screen["mirror"] = "webrtc"; screen["mirror_transport_cap"] = "gpu-hw"; screen["webrtc"]["port"] = 8091;
+    screen["webrtc"]["token_auth"] = false;
+    launch = vm::crosvm_command(config, {}, {}, host);
+    check(has("--webrtc-server", "port=8091,", "screen=gpu-0,codec=auto") && launch.webrtc_endpoints.size() == 1 &&
+        launch.vnc_endpoints.empty(), "mirror WebRTC listener at the top rung emits no ceiling");
+    screen["exporter"] = "vnc"; screen["transport_cap"] = "gpu-hw";
+    launch = vm::crosvm_command(config, {}, {}, host);
+    bool webrtc = false, native = false;
+    for (const auto& arg : launch.argv) { webrtc = webrtc || arg == "--webrtc-server"; native = native || arg == "--android-display-service"; }
+    check(!webrtc && !native && launch.vnc_endpoints.size() == 1, "a mirror beside a VNC exporter is ignored");
+}
 void kms_launch_arguments() {
     Json::Value config;
     config["id"] = random_id(true); config["name"] = "kms-contract";
@@ -2074,6 +2109,7 @@ int main() {
         {"vnc_launch_metadata", vnc_launch_metadata},
         {"kms_launch_arguments", kms_launch_arguments},
         {"webrtc_launch_arguments", webrtc_launch_arguments},
+        {"mirror_launch_arguments", mirror_launch_arguments},
         {"crosvm_disk_capability_process", crosvm_disk_capability_process},
         {"crosvm_retained_disk_attachment", crosvm_retained_disk_attachment},
         {"qemu_retained_disk_attachment", qemu_retained_disk_attachment},

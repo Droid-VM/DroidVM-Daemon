@@ -338,18 +338,21 @@ std::string transport_default(const std::string& id, const std::string& exporter
     for (const char* option : transport_options(id, exporter)) if (transport_implemented(exporter, option)) best = option;
     return best;
 }
-// VMScreenConfig.getTransportCap
-std::string transport_cap(const Screen& screen) {
-    const auto exporter = screen.exporter();
-    const auto stored = lower(string(*screen.item, "transport_cap", ""));
+// The key one edge's ceiling is stored under: the exporter's, or the mirror's beside it.
+const char* cap_key(const Screen& screen, const std::string& exporter) {
+    return exporter != screen.exporter() ? "mirror_transport_cap" : "transport_cap";
+}
+// VMScreenConfig.getTransportCap, for the edge from the screen to `exporter`.
+std::string edge_transport_cap(const Screen& screen, const std::string& exporter) {
+    const auto stored = lower(string(*screen.item, cap_key(screen, exporter), ""));
     for (const char* option : transport_options(screen.id, exporter)) if (stored == option) return stored;
     return transport_default(screen.id, exporter);
 }
+std::string transport_cap(const Screen& screen) { return edge_transport_cap(screen, screen.exporter()); }
 // DisplayTransportCap.emittedToken
-std::optional<std::string> emitted_token(const Screen& screen) {
-    const auto exporter = screen.exporter();
+std::optional<std::string> emitted_token(const Screen& screen, const std::string& exporter) {
     const auto options = transport_options(screen.id, exporter);
-    const auto ceiling = transport_cap(screen), top = transport_default(screen.id, exporter);
+    const auto ceiling = edge_transport_cap(screen, exporter), top = transport_default(screen.id, exporter);
     int ceiling_at = -1, top_at = -1;
     for (int i = 0; i < static_cast<int>(options.size()); ++i) {
         if (ceiling == options[i]) ceiling_at = i;
@@ -358,10 +361,11 @@ std::optional<std::string> emitted_token(const Screen& screen) {
     if (ceiling_at < 0 || ceiling_at >= top_at) return std::nullopt;
     return ceiling;
 }
-std::string transport_cap_arg(const Screen& screen) {
-    const auto token = emitted_token(screen);
+std::string transport_cap_arg(const Screen& screen, const std::string& exporter) {
+    const auto token = emitted_token(screen, exporter);
     return token ? ",transport-cap=" + *token : "";
 }
+std::string transport_cap_arg(const Screen& screen) { return transport_cap_arg(screen, screen.exporter()); }
 bool has_gpu_blit_binding(const Json::Value& config) {
     for (const auto& screen : screens_of(config)) {
         if (!screen.enabled() || screen.exporter() == "NONE") continue;
@@ -706,16 +710,20 @@ struct Builder {
             } else if (exporter == "NATIVE") {
                 args.push_back("--android-display-service");
                 args.push_back("name=droidvm_disp_" + vm_id() + "_" + screen.id + ",screen=" + screen.id + transport_cap_arg(screen));
-            } else if (exporter == "VNC") {
+            }
+            // The network exporter: the screen's only one, or the mirror crosvm feeds beside the
+            // native display on the same screen.
+            const auto network = screen.network();
+            if (network == "VNC") {
                 args.push_back("--vnc-server");
-                args.push_back(vnc_arg(screen) + transport_cap_arg(screen));
+                args.push_back(vnc_arg(screen) + transport_cap_arg(screen, network));
                 const auto binding = vnc_binding(screen, run.vnc);
                 launch.vnc_endpoints.push_back({screen.id, binding.host, std::max<int64_t>(binding.port, 1),
                     binding.password, screen.input_enabled(), ""});
-            } else if (exporter == "WEBRTC") {
+            } else if (network == "WEBRTC") {
                 const auto rtc = webrtc_binding(screen);
                 args.push_back("--webrtc-server");
-                args.push_back(webrtc_arg(screen, rtc) + transport_cap_arg(screen));
+                args.push_back(webrtc_arg(screen, rtc) + transport_cap_arg(screen, network));
                 launch.webrtc_endpoints.push_back({screen.id, rtc.host, rtc.port, rtc.token, screen.input_enabled()});
             }
         }
@@ -1410,7 +1418,9 @@ bool resolves_to_gunyah(const Json::Value& item, const HostFacts& host) {
 std::string screen_transport_cap(const Json::Value& config, const std::string& id) {
     const auto screen = find_screen(config, id.c_str());
     if (!screen) return transport_default(id, "NONE");
-    return transport_cap(*screen);
+    // Asked by the VNC/WebRTC info calls, so it is the network edge's ceiling.
+    const auto network = screen->network();
+    return network == "NONE" ? transport_cap(*screen) : edge_transport_cap(*screen, network);
 }
 int64_t boot_guest_prealloc_mb(const Json::Value& item) {
     int64_t mb = boot_media_guest_mb(item);

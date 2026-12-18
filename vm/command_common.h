@@ -22,6 +22,8 @@ inline const Names hypervisors{"AUTO", "SOFT", "KVM", "GUNYAH", "GENIEZONE"};
 inline const Names protections{"PROTECTED_NORMAL", "PROTECTED_PROTECTED", "PROTECTED_WITHOUT_FIRMWARE", "PSEUDO_UNPROTECTED"};
 inline const Names gpu_backends{"NONE", "GPU_2D", "GPU_GFXSTREAM", "GPU_VIRGLRENDERER"};
 inline const Names exporters{"NATIVE", "VNC", "KMS", "WEBRTC", "NONE"};
+// VMScreenConfig "mirror": a network viewer beside the native display.
+inline const Names mirrors{"VNC", "WEBRTC", "NONE"};
 inline const Names disk_buses{"VIRTIO", "SCSI", "PMEM", "PFLASH", "CDROM"};
 inline const Names dir_caches{"NEVER", "AUTO", "ALWAYS"};
 // PeripheralType; an unknown name reads as VIRTIO_SOUND, so every type the app
@@ -64,6 +66,16 @@ struct Screen {
     const Json::Value* item;
     bool enabled() const { return boolean(*item, "enabled", false); }
     std::string exporter() const { return java_enum(*item, "exporter", "NONE", exporters); }
+    // The network viewer crosvm feeds beside a native display (a display tap). Only gpu-0 can
+    // mirror; anywhere else the stored value is ignored, exactly as crosvm would refuse it.
+    std::string mirror() const {
+        return id == gpu0 && exporter() == "NATIVE" ? java_enum(*item, "mirror", "NONE", mirrors) : "NONE";
+    }
+    // VNC or WEBRTC when the screen is reachable over the network, as its exporter or its mirror.
+    std::string network() const {
+        const auto value = exporter();
+        return value == "VNC" || value == "WEBRTC" ? value : mirror();
+    }
     bool input_enabled() const { return boolean(*item, "input_enabled", true); }
 };
 std::optional<Screen> find_screen(const Json::Value& config, const char* id);

@@ -202,7 +202,8 @@ void resolve_vnc(Json::Value& config) {
         if (!screens.isObject() || !screens[id].isObject()) continue;
         auto& screen = screens[id];
         if (!config::boolean(screen, "enabled")) continue;
-        const auto exporter = config::java_enum(screen, "exporter", "NONE", command::exporters);
+        // The exporter, or the mirror beside a native display: either way a listener to resolve.
+        const auto exporter = command::Screen{id, &screen}.network();
         if (exporter != "VNC" && exporter != "WEBRTC") continue;
         auto& listener = child(screen, exporter == "VNC" ? "vnc" : "webrtc");
         auto port = config::integer(listener, "port", -1);
@@ -1576,7 +1577,7 @@ VmRuntime::DisplayTarget VmRuntime::display_target() const {
         DisplayScreen item{screen.id, false, {}, false, {}};
         if (!screen.enabled()) item.reason = "disabled";
         else if (retired_ || state_ != State::running || pid_.load() <= 0 || control_uncertain_) item.reason = "not-running";
-        else if (screen.exporter() == "WEBRTC") {
+        else if (screen.network() == "WEBRTC") {
             // Not an RFB stream: the browser talks to crosvm's own viewer page directly.
             item.reason = "webrtc";
             const auto endpoint = std::find_if(webrtc_endpoints_.begin(), webrtc_endpoints_.end(),
@@ -1585,7 +1586,7 @@ VmRuntime::DisplayTarget VmRuntime::display_target() const {
                 item.webrtc = *endpoint;
                 item.input_enabled = endpoint->input_enabled;
             } else item.reason = "unsupported";
-        } else if (screen.exporter() != "VNC") item.reason = "not-vnc";
+        } else if (screen.network() != "VNC") item.reason = "not-vnc";
         else {
             const auto endpoint = std::find_if(vnc_endpoints_.begin(), vnc_endpoints_.end(),
                 [&](const auto& value) { return value.screen == screen.id; });

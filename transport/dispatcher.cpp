@@ -690,7 +690,7 @@ Json::Value RequestDispatcher::execute_vm(const CallContext& caller, const std::
                 for (const char* candidate : {"gpu-0", "simplefb"}) {
                     const auto& row = config::member(config::member(config, "screens"), candidate);
                     if (!row.isObject() || !config::boolean(row, "enabled") ||
-                        config::java_enum(row, "exporter", "NONE", {"NATIVE", "VNC", "NONE"}) != "VNC") continue;
+                        vm::command::Screen{candidate, &row}.network() != "VNC") continue;
                     if (screen.empty() || screen == candidate) { found = candidate; break; }
                 }
                 if (found.empty()) { result["message"] = "VNC is not enabled for this VM"; return result; }
@@ -713,7 +713,7 @@ Json::Value RequestDispatcher::execute_vm(const CallContext& caller, const std::
                 for (const char* candidate : {"gpu-0", "simplefb"}) {
                     const auto& row = config::member(config::member(config, "screens"), candidate);
                     if (!row.isObject() || !config::boolean(row, "enabled") ||
-                        config::java_enum(row, "exporter", "NONE", vm::command::exporters) != "WEBRTC") continue;
+                        vm::command::Screen{candidate, &row}.network() != "WEBRTC") continue;
                     if (screen.empty() || screen == candidate) { found = candidate; break; }
                 }
                 if (found.empty()) { result["message"] = "WebRTC is not enabled for this VM"; return result; }
