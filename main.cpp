@@ -378,6 +378,10 @@ int main(int argc, char** argv) {
             throw std::runtime_error("exactly one of --run-dir/--data-dir and --apk are required");
         if (configuration_owner && data_directory.empty())
             throw std::runtime_error("--configuration-owner requires --data-dir");
+        // Services that keep files of their own (captures, storage pools, caches)
+        // read it from here; another package or Android user has another directory.
+        if (!data_directory.empty() && setenv("DROIDVM_DATA_DIR", data_directory.c_str(), 1) != 0)
+            throw std::system_error(errno, std::generic_category(), "set the data directory");
 #ifdef DROIDVM_KEYBOARD_FIXTURE
         if (keyboard_name.empty()) throw std::runtime_error("--test-keyboard-name is required");
 #endif
