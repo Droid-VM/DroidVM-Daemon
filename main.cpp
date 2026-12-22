@@ -571,6 +571,7 @@ int main(int argc, char** argv) {
                 context.cache_dir = (data / "cache").string();
                 context.run_dir = (data / "run").string();
                 context.lbx = (data / "bin/lbx").string();
+                context.apk = apk;
                 context.configuration_gate = configuration_gate;
                 tool_data_dir = context.data_dir;
                 // The Android panel is global host state as well; one owner per device.
