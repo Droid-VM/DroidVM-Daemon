@@ -35,10 +35,12 @@
 #include <set>
 #include <sched.h>
 #include <signal.h>
+#include <spawn.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <thread>
 #include <tuple>
 #include <unistd.h>
@@ -71,6 +73,24 @@ bool needs_avf_root_staging(const std::string& path) {
         if (path.rfind(prefix, 0) == 0) return true;
     }
     return false;
+}
+// Whether `vm run` takes --cpu-topology cpu_count=N. Its help omits the value, so ask the argument
+// parser: it exits 2 for a value it rejects, and otherwise goes on to --help and exits 0. Without
+// --help it would connect to virtmgr, which crashes in the daemon's domain and leaves `vm` waiting.
+bool avf_accepts_cpu_count(const char* vm_binary) {
+    std::array<const char*, 6> argv{vm_binary, "run", "--cpu-topology", "cpu_count=2", "--help", nullptr};
+    posix_spawn_file_actions_t files;
+    if (posix_spawn_file_actions_init(&files) != 0) return false;
+    pid_t pid = -1;
+    const bool started = posix_spawn_file_actions_addopen(&files, 0, "/dev/null", O_RDONLY, 0) == 0
+        && posix_spawn_file_actions_addopen(&files, 1, "/dev/null", O_WRONLY, 0) == 0
+        && posix_spawn_file_actions_addopen(&files, 2, "/dev/null", O_WRONLY, 0) == 0
+        && posix_spawn(&pid, vm_binary, &files, nullptr, const_cast<char* const*>(argv.data()), environ) == 0;
+    posix_spawn_file_actions_destroy(&files);
+    if (!started) return false;
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return false;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 bool is_avf_fuse_storage(const std::string& path) {
     static constexpr const char* prefixes[] = {
@@ -1290,6 +1310,7 @@ bool VmRuntime::launch_avf(const Json::Value& config, const BootPlan& plan, std:
     run.stage_dir = stage_dir;
     run.hypervisor_version = read_android_property("ro.boot.hypervisor.version");
     run.root_mode = root_mode;
+    if (command::integer(config, "cpu_count", 1) > 1) run.cpu_count_topology = avf_accepts_cpu_count(vm_binary);
 
     try {
         if (plan.uefi) {
@@ -1715,6 +1736,14 @@ bool VmRuntime::resume(std::optional<Observation> expected) {
 }
 bool VmRuntime::control_transition(std::optional<Observation> expected, State from, State to, const std::string& command) {
     std::lock_guard lock(lock_);
+    {
+        // `vm run` has no such control: refuse before anything is sent, so the state stays certain.
+        std::lock_guard state(state_mutex_);
+        if (avf_) {
+            if (expected) throw ServiceError(ErrorCode::unavailable, "AVF VMs cannot be suspended or resumed");
+            return false;
+        }
+    }
     if (reboot_requested_ || !claim_action(expected, {from})) return false;
     if (send_control(command) != 0) {
         { std::lock_guard state(state_mutex_); control_uncertain_ = true; version_.changed(); }
