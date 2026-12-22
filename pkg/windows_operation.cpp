@@ -489,10 +489,15 @@ std::string optimized_sdcard_path(const std::string& path, bool optimize) {
 
 // wintool never creates the output folder, and the App's default one is missing on a new phone.
 // Go through the logical path so that shared storage assigns the owner and label.
-std::optional<TaskCompletion> prepare_output_folder(const std::string& output_path) {
+// An output that exists is refused before anything starts: it can be the disk of another VM, as the
+// App proposes the same name every time.
+std::optional<TaskCompletion> prepare_output(const std::string& output_path) {
+    std::error_code ec;
+    if (std::filesystem::symlink_status(output_path, ec).type() != std::filesystem::file_type::not_found)
+        return TaskCompletion::failure(ErrorCode::conflict, "Output already exists: " + output_path);
+    ec.clear();
     const auto folder = std::filesystem::path(output_path).parent_path();
     if (folder.empty()) return std::nullopt;
-    std::error_code ec;
     std::filesystem::create_directories(folder, ec);
     if (!ec) return std::nullopt;
     return TaskCompletion::failure(ErrorCode::unavailable,
@@ -2107,8 +2112,10 @@ TaskCompletion WindowsOperationService::execute(
         if (ec) {
             return TaskCompletion::failure(ErrorCode::unavailable, "Failed to create UUP cache directory: " + ec.message());
         }
-        if (auto folder_err = prepare_output_folder(output_path)) return std::move(*folder_err);
+        if (auto refused = prepare_output(output_path)) return std::move(*refused);
 
+        // wintool writes to a temporary name and never replaces a file, so nothing of ours is at the
+        // output after it was cancelled.
         if (output_kind == "iso" || output_kind == "wim" || output_kind == "esd") {
             std::vector<std::string> args{
                 "uup", "build",
@@ -2132,10 +2139,7 @@ TaskCompletion WindowsOperationService::execute(
             }
             control.progress({"uup_" + output_kind, "bytes", 0, std::nullopt});
             const auto outcome = run_wintool(tool, args, true, control, *stopping_);
-            if (outcome.cancelled) {
-                unlink(io_output_path.c_str());
-                return TaskCompletion::cancelled();
-            }
+            if (outcome.cancelled) return TaskCompletion::cancelled();
             if (outcome.exit_code != 0) {
                 const auto err = trim_error(outcome, "Failed to export Windows " + output_kind + " from UUP");
                 if (err.find("unknown") != std::string::npos || err.find("usage") != std::string::npos) {
@@ -2197,7 +2201,7 @@ TaskCompletion WindowsOperationService::execute(
         control.progress({"uup_build", "bytes", 0, std::nullopt});
         const auto outcome = run_wintool(tool, args, true, control, *stopping_);
         if (outcome.cancelled) {
-            unlink(build_target.c_str());
+            if (needs_convert) unlink(build_target.c_str());
             return TaskCompletion::cancelled();
         }
         if (outcome.exit_code != 0) {
@@ -2230,7 +2234,7 @@ TaskCompletion WindowsOperationService::execute(
         const auto io_output_path = opt_path(output_path);
         const auto io_source_path = opt_path(request["sourcePath"].asString());
         const auto fmt = request["format"].asString();
-        if (auto folder_err = prepare_output_folder(output_path)) return std::move(*folder_err);
+        if (auto refused = prepare_output(output_path)) return std::move(*refused);
         if (fmt == "wim" || fmt == "esd" || fmt == "iso") {
             std::vector<std::string> args{
                 "build",
@@ -2241,10 +2245,7 @@ TaskCompletion WindowsOperationService::execute(
             };
             control.progress({"export_" + fmt, "bytes", 0, std::nullopt});
             const auto outcome = run_wintool(tool, args, true, control, *stopping_);
-            if (outcome.cancelled) {
-                unlink(io_output_path.c_str());
-                return TaskCompletion::cancelled();
-            }
+            if (outcome.cancelled) return TaskCompletion::cancelled();
             if (outcome.exit_code != 0) {
                 const auto err = trim_error(outcome, "Failed to export " + fmt + " image");
                 if (err.find("unknown") != std::string::npos || err.find("usage") != std::string::npos) {
@@ -2290,7 +2291,7 @@ TaskCompletion WindowsOperationService::execute(
         control.progress({"build_disk", "bytes", 0, std::nullopt});
         const auto outcome = run_wintool(tool, args, true, control, *stopping_);
         if (outcome.cancelled) {
-            unlink(build_target.c_str());
+            if (needs_convert) unlink(build_target.c_str());
             return TaskCompletion::cancelled();
         }
         if (outcome.exit_code != 0) {
