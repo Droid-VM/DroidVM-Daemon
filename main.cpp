@@ -499,6 +499,7 @@ int main(int argc, char** argv) {
             droidvm::LegacyEvents legacy_events;
             droidvm::TaskLimits task_limits;
             task_limits.background_workers = 2;
+            task_limits.records = 1024; // Half an hour of clicking through the Windows pages.
             task_limits.max_result_bytes = 256u << 10; // Bounded package previews; shared retained quota is unchanged.
             // One gate admits configuration readers/writers and VM starts in coordinated mode.
             const auto configuration_gate = configuration_owner ? std::make_shared<droidvm::ConfigurationGate>() : nullptr;
