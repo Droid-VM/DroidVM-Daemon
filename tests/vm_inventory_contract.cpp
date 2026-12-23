@@ -604,6 +604,8 @@ void coordinated_disk_start_guard() {
     check(!runtime->start() && attaches == 0, "old runtime remains retired after repair");
     runtime = inventory.runtime(admin, row["id"].asString());
     check(!runtime->start() && attaches == 1, "repaired diskless VM passes guard and reaches bounded test rejection");
+    check(runtime->start_refusal() == "network setup failed: test stops before any network or VMM creation",
+          "a refused network says why the VM did not start");
     coordinator.reset();
     check(!runtime->start() && attaches == 1, "expired configuration owner rejects startup without dangling callback");
 }

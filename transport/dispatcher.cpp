@@ -844,7 +844,11 @@ Json::Value RequestDispatcher::execute_vm(const CallContext& caller, const std::
                     ? std::optional(request["clear_logs_before_start"].asBool()) : std::nullopt);
                 const auto entry = legacy_id(request, "boot_entry");
                 done = target->start(entry.empty() ? std::nullopt : std::optional(entry), {}, clear_logs);
-                if (!done) { result["message"] = "failed to start VM"; return result; }
+                if (!done) {
+                    const auto reason = target->start_refusal();
+                    result["message"] = reason.empty() ? "failed to start VM" : "Cannot start VM: " + reason;
+                    return result;
+                }
             } else if (command == "vm_control") {
                 const auto cmd = legacy_id(request, "cmd");
                 if (cmd.empty()) { result["message"] = "missing cmd"; return result; }

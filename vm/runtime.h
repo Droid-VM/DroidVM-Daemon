@@ -139,8 +139,9 @@ public:
     // Kept across guest reboots, restored after final stop or failed admission.
     bool start(std::optional<std::string> boot_entry = {}, const Json::Value& overrides = Json::Value(), bool clear_logs = false,
                std::optional<Observation> expected = {});
-    // Why the latest start() returned false at validation (unregistered or shared
-    // writable disk, refused disk lease, private-config rule); empty otherwise.
+    // Why the latest start() returned false: validation (unregistered or shared
+    // writable disk, refused disk lease, private-config rule), network setup or
+    // memory; empty otherwise.
     std::string start_refusal() const { std::lock_guard lock(state_mutex_); return start_refusal_; }
     bool stop(std::optional<Observation> expected = {});
     bool reboot(std::optional<Observation> expected = {});

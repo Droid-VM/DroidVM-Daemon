@@ -652,7 +652,11 @@ bool VmRuntime::start_locked(bool relaunch, bool clear_logs) {
         cleanup_taps();
         cleanup_backend();
         release_disks();
-        { std::lock_guard state(state_mutex_); worker_ = false; }
+        {
+            std::lock_guard state(state_mutex_);
+            worker_ = false;
+            if (!context_.private_console) start_refusal_ = error.what();
+        }
         set_state(State::stopped);
         return false;
     }
@@ -689,8 +693,14 @@ bool VmRuntime::setup_taps() {
             created.emplace_back(network, nic, tap);
         }
     } catch (const std::exception& error) {
-        if (auto* stdio = log("stdio")) stdio->append(std::string("network setup failed: ") + error.what() + "\n");
-        { std::lock_guard lock(state_mutex_); nic_transports_.clear(); }
+        const auto reason = std::string("network setup failed: ") + error.what();
+        context_.warn("Cannot start VM " + config::string(config, "name") + ": " + reason);
+        if (auto* stdio = log("stdio")) stdio->append(reason + "\n");
+        {
+            std::lock_guard lock(state_mutex_);
+            nic_transports_.clear();
+            if (!context_.private_console) start_refusal_ = reason;
+        }
         for (const auto& [network, nic, tap] : created) try { context_.detach_nic(network, nic, tap); } catch (const std::exception&) {}
         return false;
     }
