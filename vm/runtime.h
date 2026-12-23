@@ -261,5 +261,6 @@ private:
     void require_display(const Observation& expected) const; // state_mutex_ held
     int send_control(const std::string& command);
     void kill_process();
+    void end_process(); // asks the VMM to exit and makes sure that it does; lock_ held
 };
 }

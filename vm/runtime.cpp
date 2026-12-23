@@ -1593,6 +1593,15 @@ void VmRuntime::kill_process() {
     std::lock_guard lock(state_mutex_);
     if (process_) process_->signal(SIGKILL);
 }
+void VmRuntime::end_process() {
+    if (send_control("stop") != 0) { kill_process(); return; }
+    // An accepted request is no exit yet: crosvm can hang in its own teardown,
+    // which left the VM in "stopping" for good, with its disks and network held.
+    std::lock_guard lock(state_mutex_);
+    if (process_) process_->kill_after(15s, [warn = context_.warn, id = id_] {
+        warn("VM " + id + ": the VMM accepted the stop but did not exit within 15 s; killed");
+    });
+}
 // QemuBackendInstance.sendQMP: greeting, qmp_capabilities, one command.
 int VmRuntime::send_qmp(const std::string& command) {
     Json::Value request;
@@ -1715,16 +1724,14 @@ bool VmRuntime::stop(std::optional<Observation> expected) {
     stopped_by_user_ = true;
     set_state(State::stopping);
     { std::lock_guard state(state_mutex_); if (!process_) return true; } // the worker observes stopped_by_user_
-    if (send_control("stop") == 0) return true;
-    kill_process();
+    end_process();
     return true;
 }
 bool VmRuntime::reboot(std::optional<Observation> expected) {
     std::lock_guard lock(lock_);
     if (reboot_requested_ || !claim_action(expected, {State::running})) return false;
     reboot_requested_ = true;
-    if (send_control("stop") == 0) return true;
-    kill_process();
+    end_process();
     return true;
 }
 bool VmRuntime::suspend(std::optional<Observation> expected) {
