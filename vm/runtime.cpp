@@ -1571,7 +1571,8 @@ void VmRuntime::finish_stopped(int code) {
     finish_stopped_locked(code);
 }
 void VmRuntime::finish_stopped_locked(int code) {
-    exit_code_ = code;
+    // A start that the user stopped before there was a VMM has not failed.
+    exit_code_ = stopped_by_user_ ? 0 : code;
     cleanup_taps();
     cleanup_backend();
     release_disks();
