@@ -930,11 +930,12 @@ bool VmRuntime::launch(const Json::Value& config, const BootPlan& plan, std::str
         if (slots.isArray()) for (const auto& slot : slots) {
             const auto path = config::string(slot, "path");
             if (path.empty()) continue;
-            const auto bus = config::java_enum(slot, "bus", "VIRTIO", {"VIRTIO", "SCSI", "CDROM", "PFLASH", "PMEM"});
+            const auto bus = config::java_enum(slot, "bus", "VIRTIO", {"VIRTIO", "SCSI", "CDROM", "USB_CDROM", "PFLASH", "PMEM"});
             if (bus == "PFLASH") continue;
             const auto& image = images.at(path);
             if ((image.format != "raw" && image.format != "qcow2") ||
-                (image.parent && image.format != "qcow2") || (bus == "PMEM" && (image.format != "raw" || image.parent)))
+                (image.parent && image.format != "qcow2") || (bus == "PMEM" && (image.format != "raw" || image.parent)) ||
+                (bus == "USB_CDROM" && image.parent)) // --usb-cdrom takes no backing chain
                 throw std::runtime_error("Unsupported retained crosvm disk format for this bus");
             if (bus != "PMEM") {
                 auto& chain = (*run.disk_backing_fds)[path];
@@ -958,7 +959,7 @@ bool VmRuntime::launch(const Json::Value& config, const BootPlan& plan, std::str
                 }
             }
             if (!run.disk_fds->contains(path)) {
-                auto fd = lease->open_file(path, !config::boolean(slot, "readonly") && bus != "CDROM");
+                auto fd = lease->open_file(path, !config::boolean(slot, "readonly") && bus != "CDROM" && bus != "USB_CDROM");
                 run.disk_fds->emplace(path, fd.get());
                 disk_io.push_back(std::move(fd));
             }
@@ -1047,6 +1048,8 @@ bool VmRuntime::launch(const Json::Value& config, const BootPlan& plan, std::str
                 [this] { return stopped_by_user_ || context_.shutting_down(); });
         };
         host.crosvm_uvc_camera = supported("--uvc-camera");
+        host.crosvm_usb_input = supported("--usb-input");
+        host.crosvm_usb_cdrom = supported("--usb-cdrom");
         host.crosvm_trackpad_contacts = supported("contacts");
         host.crosvm_trackpad_touch_size = supported("touch-size");
         host.crosvm_trackpad_haptics = supported("haptics");
@@ -1175,8 +1178,8 @@ bool VmRuntime::launch_qemu(const Json::Value& config, const BootPlan& plan, std
         if (slots.isArray()) for (const auto& slot : slots) {
             auto path = config::string(slot, "path");
             if (path.empty()) continue;
-            const auto bus = config::java_enum(slot, "bus", "VIRTIO", {"VIRTIO", "SCSI", "CDROM", "PFLASH", "PMEM"});
-            const bool write = !config::boolean(slot, "readonly") && bus != "CDROM";
+            const auto bus = config::java_enum(slot, "bus", "VIRTIO", {"VIRTIO", "SCSI", "CDROM", "USB_CDROM", "PFLASH", "PMEM"});
+            const bool write = !config::boolean(slot, "readonly") && bus != "CDROM" && bus != "USB_CDROM";
             access[path] = access[path] || write;
             if (bus == "VIRTIO") virtio_paths.insert(path);
             if (bus == "PFLASH" || bus == "PMEM") {
