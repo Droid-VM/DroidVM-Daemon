@@ -2164,6 +2164,37 @@ void daemon_bugfix_contracts() {
         check(arg_after(launch.argv, "--swiotlb") == "256", "protected GenieZone keeps --swiotlb 256");
     }
 
+    // GenieZone firmware boots are pinned unless the VM says otherwise, vCPU 0 on the weakest
+    // core (Windows 0x5C); nothing changes for other hypervisors or for a direct kernel boot.
+    {
+        Json::Value cfg;
+        cfg["id"] = random_id(true); cfg["name"] = "gz-pin";
+        cfg["hypervisor"] = "GENIEZONE";
+        cfg["cpu_count"] = 6;
+        vm::HostFacts host; host.has_gzvm = host.has_kvm = host.has_gunyah = true;
+        for (int cpu = 0; cpu < 8; ++cpu)
+            host.cpu_cores.push_back({cpu, cpu < 4 ? 502 : cpu < 7 ? 880 : 1024, cpu < 4 ? 2100000 : cpu < 7 ? 3000000 : 3600000});
+        vm::BootPlan uefi; uefi.uefi = true;
+        auto launch = vm::crosvm_command(cfg, {}, uefi, host);
+        check(arg_after(launch.argv, "--cpu-affinity") == "0=2:1=3:2=4:3=5:4=6:5=7", "GenieZone UEFI VM is pinned by default");
+        check(!has_flag(vm::crosvm_command(cfg, {}, {}, host).argv, "--cpu-affinity"), "GenieZone kernel boot floats");
+        cfg["cpu_pin_auto"] = false;
+        check(!has_flag(vm::crosvm_command(cfg, {}, uefi, host).argv, "--cpu-affinity"), "explicit cpu_pin_auto=false floats");
+        cfg.removeMember("cpu_pin_auto");
+        cfg["cpu_affinity"] = "0=7";
+        launch = vm::crosvm_command(cfg, {}, uefi, host);
+        check(arg_after(launch.argv, "--cpu-affinity") == "0=7", "explicit affinity wins on GenieZone");
+        cfg.removeMember("cpu_affinity");
+        cfg["cpu_count"] = 1;
+        check(!has_flag(vm::crosvm_command(cfg, {}, uefi, host).argv, "--cpu-affinity"), "one GenieZone vCPU floats");
+        cfg["cpu_count"] = 6;
+        for (const char* other : {"KVM", "GUNYAH", "AUTO"}) {
+            cfg["hypervisor"] = other;
+            check(!has_flag(vm::crosvm_command(cfg, {}, uefi, host).argv, "--cpu-affinity"),
+                "UEFI VM on another hypervisor still floats by default");
+        }
+    }
+
     // DRM2KGSL default drm-host-mb=64 when omitted, still respects explicit 0.
     {
         Json::Value cfg;
