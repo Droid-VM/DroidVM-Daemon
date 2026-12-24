@@ -1160,7 +1160,8 @@ Json::Value RequestDispatcher::execute(ClientSession& session, const std::string
             TaskRef ref{string_field(request, "epoch"), string_field(request, "task_id")};
             const auto task = command == "task_get" ? tasks_.get(caller, ref) : tasks_.cancel(caller, ref);
             result["task"] = task_summary(task);
-            if (task.state == TaskState::succeeded) result["task"]["result"] = task.result;
+            if (task.state == TaskState::succeeded || (task.result_available && !task.result.isNull()))
+                result["task"]["result"] = task.result;
         } else if (command == "task_snapshot") {
             return snapshot_json(tasks_.snapshot(caller, size_field(request, "max_bytes", 256u << 10)));
         } else if (command == "network_config_document") {

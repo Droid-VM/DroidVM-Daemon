@@ -478,6 +478,44 @@ ErrorCode map_error_code(const ProcessOutcome& outcome) {
     return ErrorCode::internal;
 }
 
+std::string detect_ntfs_refused_code(const ProcessOutcome& outcome) {
+    if (outcome.worker_error_code == "ntfs_hibernated" ||
+        outcome.worker_error_code == "ntfs_journal_open") {
+        return outcome.worker_error_code;
+    }
+    const std::string& err = outcome.stderr_text;
+    if (err.find("ntfs_hibernated:") != std::string::npos ||
+        err.find("hiberfil.sys is active") != std::string::npos) {
+        return "ntfs_hibernated";
+    }
+    if (err.find("ntfs_journal_open:") != std::string::npos ||
+        err.find("its NTFS journal ($LogFile) is unclean") != std::string::npos) {
+        return "ntfs_journal_open";
+    }
+    return {};
+}
+
+TaskCompletion wintool_failure(
+    const ProcessOutcome& outcome,
+    const std::string& fallback,
+    const std::string& action,
+    const std::string& disk_id
+) {
+    const auto msg = trim_error(outcome, fallback);
+    const auto ntfs_code = detect_ntfs_refused_code(outcome);
+    if (!ntfs_code.empty()) {
+        Json::Value result(Json::objectValue);
+        result["action"] = action;
+        if (!disk_id.empty()) result["diskId"] = disk_id;
+        result["message"] = msg;
+        Json::Value payload(Json::objectValue);
+        payload["errorCode"] = ntfs_code;
+        result["payload"] = std::move(payload);
+        return TaskCompletion::failure(map_error_code(outcome), msg, std::move(result));
+    }
+    return TaskCompletion::failure(map_error_code(outcome), msg);
+}
+
 std::string optimized_sdcard_path(const std::string& path, bool optimize) {
     if (!optimize) return path;
     constexpr std::string_view emulated = "/storage/emulated/";
@@ -3074,6 +3112,8 @@ TaskCompletion WindowsOperationService::execute(
     } else if (action == "disk-fs-rename") {
         args = {"fs", "mv", binding.path, request["partition"].asString(),
                 request["path"].asString(), request["newPath"].asString()};
+    } else if (action == "disk-fs-clear-dirty") {
+        args = {"fs", "clear-dirty", binding.path, request["partition"].asString()};
     } else {
         return TaskCompletion::failure(ErrorCode::invalid_argument, "Unsupported Windows operation");
     }
@@ -3082,7 +3122,7 @@ TaskCompletion WindowsOperationService::execute(
     const auto outcome = run_wintool(tool, args, false, control, *stopping_);
     if (outcome.cancelled) return TaskCompletion::cancelled();
     if (outcome.exit_code != 0) {
-        return TaskCompletion::failure(map_error_code(outcome), trim_error(outcome, "wintool " + action + " failed"));
+        return wintool_failure(outcome, "wintool " + action + " failed", action, disk_id);
     }
 
     Json::Value result(Json::objectValue);
