@@ -159,7 +159,7 @@ AvfLaunch avf_command(const Json::Value& config, const AvfRun& run, const BootPl
             const auto& effective_path = staged != run.staged_disk_paths.end() ? staged->second : path;
             Json::Value entry(Json::objectValue);
             entry["image"] = effective_path;
-            entry["writable"] = !boolean(*slot, "readonly", false) && bus != "CDROM";
+            entry["writable"] = !boolean(*slot, "readonly", false) && bus != "CDROM" && bus != "USB_CDROM";
             avf_disks.append(std::move(entry));
         }
         if (!avf_disks.empty()) vm_cfg["disks"] = std::move(avf_disks);

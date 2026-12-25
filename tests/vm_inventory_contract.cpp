@@ -240,6 +240,50 @@ void crosvm_retained_disk_attachment() {
     try { vm::crosvm_command(config, run, {}, {}); } catch (const std::invalid_argument&) { refused = true; }
     check(refused, "missing crosvm descriptor cannot fall back to a pathname");
 }
+// The two emulated USB devices of the first xHCI controller: the optical
+// drives (disk bus USB_CDROM) and the one keyboard and mouse (usb_input).
+void emulated_usb_devices() {
+    Json::Value config;
+    config["id"] = random_id(true); config["name"] = "usb-devices"; config["hypervisor"] = "kvm";
+    config["screens"]["gpu-0"]["enabled"] = true; config["screens"]["simplefb"]["enabled"] = false;
+    Json::Value disc; disc["bus"] = "USB_CDROM"; disc["path"] = "/registered/win11.iso";
+    config["disks"] = Json::Value(Json::arrayValue); config["disks"].append(disc);
+    const auto has = [](const std::vector<std::string>& argv, std::string_view text) {
+        return std::any_of(argv.begin(), argv.end(), [&](const auto& arg) { return arg.find(text) != std::string::npos; });
+    };
+    const auto value_of = [](const std::vector<std::string>& argv, std::string_view option) {
+        const auto at = std::find(argv.begin(), argv.end(), option);
+        return at == argv.end() || at + 1 == argv.end() ? std::string() : *(at + 1);
+    };
+    vm::HostFacts host; host.crosvm_usb_input = host.crosvm_usb_cdrom = true;
+    vm::CrosvmRun run; run.preserve_disk_paths = true;
+    vm::QemuRun qemu; qemu.preserve_disk_paths = true;
+
+    auto launch = vm::crosvm_command(config, run, {}, host);
+    check(!has(launch.argv, "--usb-cdrom") && value_of(launch.argv, "--scsi-block").find("type=cdrom") != std::string::npos &&
+        !launch.warnings.empty(), "without a controller the disc is in a VirtIO drive");
+    check(has(vm::qemu_command(config, qemu, {}, {}).argv, "scsi-cd,"), "the same under QEMU");
+
+    Json::Value controller; controller["type"] = "xhci_usb"; controller["id"] = "xhci-0";
+    config["peripherals"] = Json::Value(Json::arrayValue); config["peripherals"].append(controller);
+    launch = vm::crosvm_command(config, run, {}, host);
+    check(value_of(launch.argv, "--usb-cdrom") == "/registered/win11.iso,lock=false" && !has(launch.argv, "--scsi-block"),
+        "a USB CDROM is an option of its own, read-only without a key");
+    check(!has(launch.argv, "--usb-input") && !has(launch.argv, "--no-usb"), "USB input is asked for, not implied");
+    auto machine = vm::qemu_command(config, qemu, {}, {});
+    check(has(machine.argv, "usb-storage,bus=usb-bus.0,drive=cd0,removable=on") && has(machine.argv, "virtio-keyboard-pci"),
+        "QEMU's drive is on the first controller");
+
+    config["peripherals"][0]["usb_input"] = true;
+    launch = vm::crosvm_command(config, run, {}, host);
+    check(has(launch.argv, "--usb-input"), "the controller's switch reaches crosvm");
+    check(!has(vm::qemu_command(config, qemu, {}, {}).argv, "virtio-keyboard-pci"), "QEMU's USB keyboard is the only one");
+
+    host.crosvm_usb_input = host.crosvm_usb_cdrom = false;
+    launch = vm::crosvm_command(config, run, {}, host);
+    check(!has(launch.argv, "--usb-input") && !has(launch.argv, "--usb-cdrom") && launch.warnings.size() >= 2,
+        "an older crosvm is not given flags it refuses");
+}
 void qemu_retained_disk_attachment() {
     Json::Value config;
     config["id"] = random_id(true); config["name"] = "retained-slots";
@@ -2340,6 +2384,7 @@ int main() {
         {"crosvm_disk_capability_process", crosvm_disk_capability_process},
         {"crosvm_retained_disk_attachment", crosvm_retained_disk_attachment},
         {"qemu_retained_disk_attachment", qemu_retained_disk_attachment},
+        {"emulated_usb_devices", emulated_usb_devices},
         {"qemu_retained_disk_graph", qemu_retained_disk_graph},
         {"leased_disk_paths_reach_backends", leased_disk_paths_reach_backends},
         {"disk_option_path_encoding", disk_option_path_encoding},
