@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "web/resource_catalog.h"
-#include "common/host_path_mapper.h"
 #include "common/wire.h"
 #include "services/context.h"
-#include <cstdlib>
 #include <iostream>
 #include <source_location>
 #include <stdexcept>
-#include <unistd.h>
 void require(bool value, const std::source_location& at = std::source_location::current()) {
     if (!value) throw std::runtime_error("Disk detail contract failed at line " + std::to_string(at.line()));
 }
@@ -56,20 +53,6 @@ int main() {
         try { (void)web::disk_detail(catalog, vms, "absent", "ready", image); }
         catch (const ServiceError& error) { missing = error.code() == ErrorCode::not_found; }
         require(missing);
-        // The list reads the file that disk operations write, not the view of it under /storage.
-        char file[] = "/tmp/disk-detail-XXXXXX";
-        const int fd = mkstemp(file);
-        require(fd >= 0);
-        const unsigned char header[32] = {'Q', 'F', 'I', 0xfb, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 0};
-        require(write(fd, header, sizeof(header)) == sizeof(header));
-        close(fd);
-        HostPathMapper::override_io_path([&](std::string_view path) { return path == "/base" ? std::string(file) : std::string(path); });
-        auto listed = catalog;
-        web::annotate_disk_list(listed, vms.document);
-        HostPathMapper::override_io_path({});
-        unlink(file);
-        require(listed["items"][0]["format"] == "qcow2" && listed["items"][0]["virtualBytes"] == "2147483648");
         std::cout << "Disk ancestry, descendant references, read-only rules, exact sizes and unknown-state contract passed\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

@@ -3,7 +3,6 @@
 #include <chrono>
 #include <map>
 #include "services/context.h"
-#include "common/host_path_mapper.h"
 #include "common/wire.h"
 #include "vm/vulkan_blit_probe.h"
 #include <algorithm>
@@ -169,8 +168,7 @@ void annotate_disk_list(Json::Value& catalog, const Json::Value& vms) {
         item["format"] = Json::Value(); item["virtualBytes"] = Json::Value(); item["allocatedBytes"] = Json::Value();
         const auto found = users.find(path);
         item["users"] = found == users.end() ? Json::Value(Json::arrayValue) : found->second;
-        // Disk operations write below the FUSE view of shared storage, which then shows an older state.
-        const int fd = open(HostPathMapper::io_path(path).c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY);
+        const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY);
         if (fd < 0) continue;
         struct stat info{};
         unsigned char header[24 + 8] = {};
