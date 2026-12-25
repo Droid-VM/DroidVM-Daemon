@@ -47,8 +47,8 @@ def main(probe):
         assert args.count("--battery") == int(battery), row
         assert ("--no-usb" in args) == (not rotate), row
         assert ("DROIDVM_HID_SENSOR" in str(row["env"])) == rotate, row
-        assert args.count("--simplefb") == int(fb or (gpu and rotate)), row
-        assert any("gpu-boot-bar=true" in arg for arg in args) == (gpu and rotate), row
+        assert args.count("--simplefb") == int(fb), row
+        assert not any("gpu-boot-bar=true" in arg for arg in args), row
         assert any("vram-mb=3072" in arg for arg in args) == gpu, row
     for mb, row in zip(limits, results[len(modes):]):
         if mb in (0, 1048577):

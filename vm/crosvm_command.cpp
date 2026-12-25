@@ -673,7 +673,7 @@ struct Builder {
 
     bool gpu_boot_bar(bool gunyah) const {
         return gunyah && screen_enabled(item, gpu0) &&
-            boolean(item, "gpu_boot_bar", has_screen_rotation_peripheral());
+            boolean(item, "gpu_boot_bar", false);
     }
 
     void gpu(bool gunyah) {
