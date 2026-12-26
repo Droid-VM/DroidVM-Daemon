@@ -6,6 +6,7 @@
 #include "vm/boot_plan.h"
 #include "vm/crosvm_command.h"
 #include "vm/qemu_command.h"
+#include "vm/qemu_pflash.h"
 #include "vm/host_facts.h"
 #include "vm/command_common.h"
 #include "runtime/helper_identity.h"
@@ -1145,9 +1146,30 @@ bool VmRuntime::launch_qemu(const Json::Value& config, const BootPlan& plan, std
     HostFacts root_hint;
     root_hint.data_dir = context_.data_dir;
     const auto qemu_root = command::data_dir(root_hint);
+    const auto default_firmware = qemu_root + "/usr/share/droidvm/edk2-qemu.fd";
+    const auto default_vars = qemu_root + "/usr/share/droidvm/edk2-gunyah.vars.fd";
+    // QEMU's virt machine maps two fixed 64 MiB flash banks and pflash_cfi01
+    // refuses a drive of any other size. The shipped edk2-qemu.fd (3 MiB) and
+    // the vars template (768 KiB) are smaller than one bank, so without this
+    // the launch falls back to -bios and silently drops the variable store.
+    // Pad sparse 64 MiB copies into the cache; the vars copy is per VM and
+    // kept, so the guest's UEFI variables survive restarts.
+    BootPlan qemu_boot = plan;
+    if (plan.uefi && plan.vars_enabled) {
+        std::string error;
+        const auto images = prepare_qemu_pflash(context_.cache_dir, id_,
+            plan.firmware.empty() ? default_firmware : plan.firmware,
+            plan.vars.empty() ? default_vars : plan.vars, context_.owner, error);
+        if (images) {
+            qemu_boot.firmware = images->firmware;
+            qemu_boot.vars = images->vars;
+        } else {
+            context_.warn("VM " + id_ + ": QEMU UEFI vars unavailable: " + error);
+        }
+    }
     auto host = probe_host({context_.owner, context_.run_dir + "/app-gids", geteuid() == 0 && context_.optimize_sdcard(),
-                            plan.uefi ? (plan.vars.empty() ? qemu_root + "/usr/share/droidvm/edk2-gunyah.vars.fd" : plan.vars) : std::string(),
-                            plan.uefi ? (plan.firmware.empty() ? qemu_root + "/usr/share/droidvm/edk2-qemu.fd" : plan.firmware) : std::string(),
+                            qemu_boot.uefi ? (qemu_boot.vars.empty() ? default_vars : qemu_boot.vars) : std::string(),
+                            qemu_boot.uefi ? (qemu_boot.firmware.empty() ? default_firmware : qemu_boot.firmware) : std::string(),
                             context_.data_dir});
     host.data_dir = context_.data_dir;
     auto run = qemu_sockets(config, host);
@@ -1216,7 +1238,7 @@ bool VmRuntime::launch_qemu(const Json::Value& config, const BootPlan& plan, std
         lease->verify();
     }
     QemuLaunch command;
-    try { command = qemu_command(config, run, plan, host); }
+    try { command = qemu_command(config, run, qemu_boot, host); }
     catch (const std::exception& error) { failure = error.what(); return false; }
     for (const auto& warning : command.warnings) context_.warn("VM " + id_ + ": " + warning);
     {
