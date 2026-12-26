@@ -2,6 +2,7 @@
 // Port of daemon/vm/backend/QemuBackendInstance.buildCommand and the launch
 // environment. DataItem semantics as in store/vm_config.cpp.
 #include "qemu_command.h"
+#include "qemu_pflash.h"
 #include "command_common.h"
 #include <algorithm>
 #include <climits>
@@ -14,7 +15,6 @@ namespace droidvm::vm {
 namespace {
 using namespace command;
 constexpr int max_ports = 15; // VMXhciConfig.MAX_PORTS
-constexpr int64_t qemu_pflash_size = 64LL * 1024 * 1024;
 constexpr const char* pci = "disable-legacy=on,disable-modern=off";
 
 std::vector<int> parse_qemu_cpu_set(const std::string& spec) {
@@ -351,7 +351,7 @@ struct Builder {
         if (boot.uefi) {
             const auto firmware = boot.firmware.empty() ? path_join(root, "/usr/share/droidvm/edk2-qemu.fd") : boot.firmware;
             const auto vars = boot.vars.empty() ? path_join(root, "/usr/share/droidvm/edk2-gunyah.vars.fd") : boot.vars;
-            if (boot.vars_enabled && host.qemu_firmware_size == qemu_pflash_size && host.pflash_vars_size == qemu_pflash_size) {
+            if (boot.vars_enabled && host.qemu_firmware_size == qemu_pflash_bank_size && host.pflash_vars_size == qemu_pflash_bank_size) {
                 add({"-drive", "file=" + qemu_option_value(firmware) + ",if=pflash,unit=0,format=raw,readonly=on"});
                 add({"-drive", "file=" + qemu_option_value(vars) + ",if=pflash,unit=1,format=raw"});
             } else {

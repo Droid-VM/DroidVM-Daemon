@@ -6,7 +6,10 @@
 #include "store/vm_config.h"
 #include "store/vm_ownership.h"
 #include "vm/boot_plan.h"
+#include "vm/command_common.h"
 #include "vm/nic.h"
+#include "vm/qemu_pflash.h"
+#include <algorithm>
 #include <bit>
 #include <regex>
 #include <set>
@@ -23,6 +26,13 @@ namespace {
 void access(const CallContext& caller) {
     if (!caller.authenticated) throw ServiceError(ErrorCode::unauthenticated, "Authentication required");
     if (!caller.administrator || caller.principal.empty()) throw ServiceError(ErrorCode::permission_denied, "Administrator permission required");
+}
+// The daemon data root: the directory holding files/ (persistent state),
+// cache/ and run/.
+std::string data_root(const vm::RuntimeContext& context) {
+    vm::HostFacts host;
+    host.data_dir = context.data_dir;
+    return vm::command::data_dir(host);
 }
 constexpr std::array state_names{"STOPPED", "STARTING", "RUNNING", "SUSPENDED", "STOPPING", "REBOOTING"};
 std::string read_file(int directory, const char* name) {
@@ -204,6 +214,16 @@ public:
     void commit() noexcept override {
         if (committed_) return;
         for (auto& lease : leases_) lease.retire();
+        // VM ids that disappeared from the persistent inventory lose their
+        // staged QEMU UEFI vars images with them.
+        try {
+            for (const auto& old : owner_.entries_) {
+                if (old.temporary) continue;
+                const bool kept = std::any_of(entries_.begin(), entries_.end(),
+                    [&](const Entry& next) { return next.id == old.id; });
+                if (!kept) vm::remove_qemu_pflash_vars(data_root(owner_.context_), old.id);
+            }
+        } catch (...) {}
         owner_.entries_.swap(entries_);
         owner_.config_managed_ = true;
         committed_ = true;
@@ -366,6 +386,8 @@ void VmService::remove_managed(const std::shared_ptr<vm::VmRuntime>& target,
     // Reservation teardown may enter ConfigurationService; never call it while
     // holding inventory or runtime lifecycle locks.
     released.reset();
+    // The VM is gone from the inventory: its staged UEFI vars image goes too.
+    vm::remove_qemu_pflash_vars(data_root(context_), target->id());
 }
 std::string VmService::modify(const CallContext& caller, Json::Value value) {
     access(caller);
@@ -421,6 +443,7 @@ bool VmService::remove(const CallContext& caller, const std::string& id) {
     }
     edit.retire();
     std::erase_if(entries_, [&](const Entry& entry) { return entry.vm == target; });
+    vm::remove_qemu_pflash_vars(data_root(context_), target->id());
     return true;
 }
 std::map<int, network::DhcpStatics> VmService::statics(const Json::Value& network) const {
