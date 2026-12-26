@@ -4,8 +4,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
+#include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -13,6 +16,22 @@ namespace droidvm::vm {
 namespace {
 std::atomic<unsigned> staging_counter{0};
 std::string errno_text() { return std::strerror(errno); }
+
+// FNV-1a over a source path: names a staged image after the file it was made
+// from, so different sources never share (and overwrite) one copy.
+std::string source_key(const std::string& path) {
+    uint64_t hash = 1469598103934665603ULL;
+    for (const unsigned char byte : path) { hash ^= byte; hash *= 1099511628211ULL; }
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string key(16, '0');
+    for (int index = 15; index >= 0; --index) { key[static_cast<size_t>(index)] = hex[hash & 15]; hash >>= 4; }
+    return key;
+}
+
+bool safe_vm_id(const std::string& vm_id) {
+    return !vm_id.empty() && vm_id != "." && vm_id != ".." &&
+        vm_id.find('/') == std::string::npos && vm_id.find('\0') == std::string::npos;
+}
 
 // Regular file size, or -1 when the path is missing or not a regular file.
 int64_t regular_size(const std::string& path) {
@@ -48,6 +67,26 @@ bool prefix_matches(const std::string& source, const std::string& target, int64_
         do { got_b = ::read(b.get(), right, static_cast<size_t>(got_a)); } while (got_b < 0 && errno == EINTR);
         if (got_b != got_a || std::memcmp(left, right, static_cast<size_t>(got_a)) != 0) return false;
         offset += got_a;
+    }
+    return true;
+}
+
+// Create `path` if missing and make sure the app uid owns it. droidvmd may
+// run as root; a root-owned 0700 directory would keep the app from
+// traversing or cleaning up the staged images inside it.
+bool ensure_directory(const std::string& path, uid_t owner, std::string& error) {
+    if (mkdir(path.c_str(), 0700) != 0 && errno != EEXIST) {
+        error = "cannot create " + path + ": " + errno_text();
+        return false;
+    }
+    struct stat info{};
+    if (stat(path.c_str(), &info) != 0 || !S_ISDIR(info.st_mode)) {
+        error = path + " is not a directory";
+        return false;
+    }
+    if (geteuid() == 0 && info.st_uid != owner && chown(path.c_str(), owner, owner) != 0) {
+        error = "cannot own " + path + ": " + errno_text();
+        return false;
     }
     return true;
 }
@@ -108,8 +147,8 @@ bool ensure(const std::string& source, const std::string& target, bool keep_exis
 }
 }
 
-std::optional<QemuPflashImages> prepare_qemu_pflash(const std::string& cache_dir, const std::string& vm_id,
-    const std::string& firmware, const std::string& vars, uid_t owner, std::string& error) {
+std::optional<QemuPflashImages> prepare_qemu_pflash(const std::string& cache_dir, const std::string& data_dir,
+    const std::string& vm_id, const std::string& firmware, const std::string& vars, uid_t owner, std::string& error) {
     const auto firmware_size = regular_size(firmware);
     if (firmware_size <= 0) { error = "cannot read " + firmware; return std::nullopt; }
     const auto vars_size = regular_size(vars);
@@ -117,25 +156,41 @@ std::optional<QemuPflashImages> prepare_qemu_pflash(const std::string& cache_dir
     // Already one bank each: use them as they are.
     if (firmware_size == qemu_pflash_bank_size && vars_size == qemu_pflash_bank_size)
         return QemuPflashImages{firmware, vars};
-    if (cache_dir.empty()) { error = "cache directory unavailable"; return std::nullopt; }
-    const auto directory = cache_dir + "/qemu-pflash";
-    if (mkdir(directory.c_str(), 0700) != 0 && errno != EEXIST) {
-        error = "cannot create " + directory + ": " + errno_text();
-        return std::nullopt;
-    }
     QemuPflashImages images;
     if (firmware_size == qemu_pflash_bank_size) {
         images.firmware = firmware;
     } else {
-        images.firmware = directory + "/edk2-qemu-64m.fd";
+        if (cache_dir.empty()) { error = "cache directory unavailable"; return std::nullopt; }
+        const auto directory = cache_dir + "/qemu-pflash";
+        if (!ensure_directory(directory, owner, error)) return std::nullopt;
+        images.firmware = directory + "/firmware-" + source_key(firmware) + ".fd";
         if (!ensure(firmware, images.firmware, false, owner, error)) return std::nullopt;
     }
     if (vars_size == qemu_pflash_bank_size) {
         images.vars = vars;
     } else {
-        images.vars = directory + "/vars-" + vm_id + ".fd";
+        if (data_dir.empty()) { error = "data directory unavailable"; return std::nullopt; }
+        if (!safe_vm_id(vm_id)) { error = "invalid VM id for the UEFI vars image"; return std::nullopt; }
+        if (!ensure_directory(data_dir + "/files", owner, error)) return std::nullopt;
+        const auto directory = data_dir + "/files/qemu-pflash";
+        if (!ensure_directory(directory, owner, error)) return std::nullopt;
+        images.vars = directory + "/vars-" + vm_id + "-" + source_key(vars) + ".fd";
         if (!ensure(vars, images.vars, true, owner, error)) return std::nullopt;
     }
     return images;
+}
+
+void remove_qemu_pflash_vars(const std::string& data_dir, const std::string& vm_id) {
+    if (data_dir.empty() || !safe_vm_id(vm_id)) return;
+    const auto directory = data_dir + "/files/qemu-pflash";
+    DIR* listing = opendir(directory.c_str());
+    if (!listing) return;
+    const auto prefix = "vars-" + vm_id + "-";
+    while (const auto* entry = readdir(listing)) {
+        const std::string_view name(entry->d_name);
+        if (!name.starts_with(prefix) || !name.ends_with(".fd")) continue;
+        unlink((directory + "/" + std::string(name)).c_str());
+    }
+    closedir(listing);
 }
 }

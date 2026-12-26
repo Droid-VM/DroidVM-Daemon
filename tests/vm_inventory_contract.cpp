@@ -2351,10 +2351,12 @@ void daemon_bugfix_contracts() {
 // #80 follow-up: QEMU's virt flash banks are fixed 64 MiB, while the shipped
 // edk2-qemu.fd (3 MiB) and vars template (768 KiB) are smaller, so the pflash
 // gate never fired and vars_enabled fell back to -bios. prepare_qemu_pflash
-// pads sparse 64 MiB copies; the vars copy is kept so guest variables survive.
+// pads sparse 64 MiB copies: the firmware copy stays in the cache, the per-VM
+// vars copy lives in persistent storage so guest variables survive eviction.
 void qemu_pflash_staging_contract() {
     const auto directory = std::filesystem::temp_directory_path() / ("qemu-pflash-" + random_id(true));
-    std::filesystem::create_directories(directory / "cache");
+    std::filesystem::create_directories(directory / "cache" / "qemu-pflash");
+    std::filesystem::create_directories(directory / "data" / "files" / "qemu-pflash");
     struct Cleanup {
         std::filesystem::path path;
         ~Cleanup() { std::error_code error; std::filesystem::remove_all(path, error); }
@@ -2383,12 +2385,16 @@ void qemu_pflash_staging_contract() {
     write(firmware, firmware_bytes);
     write(vars, vars_bytes);
     const auto cache = (directory / "cache").string();
+    const auto data = (directory / "data").string();
     const auto id = random_id(true);
 
     std::string error;
-    auto images = vm::prepare_qemu_pflash(cache, id, firmware.string(), vars.string(), getuid(), error);
+    auto images = vm::prepare_qemu_pflash(cache, data, id, firmware.string(), vars.string(), getuid(), error);
     check(images.has_value(), "3 MiB firmware and 768 KiB vars are staged into 64 MiB banks");
     check(images->firmware != firmware.string() && images->vars != vars.string(), "staged paths replace the small sources");
+    check(images->firmware.rfind(cache + "/qemu-pflash/firmware-", 0) == 0, "the shared firmware copy lives in the cache");
+    check(images->vars.rfind(data + "/files/qemu-pflash/vars-" + id + "-", 0) == 0,
+        "the per-VM vars copy lives in persistent app storage, keyed by VM and source path");
     check(read_size(images->firmware) == vm::qemu_pflash_bank_size, "staged firmware is exactly one 64 MiB bank");
     check(read_size(images->vars) == vm::qemu_pflash_bank_size, "staged vars is exactly one 64 MiB bank");
     check(read_prefix(images->firmware, firmware_bytes.size()) == firmware_bytes, "staged firmware starts with the source bytes");
@@ -2400,6 +2406,14 @@ void qemu_pflash_staging_contract() {
         char tail = 1;
         input.read(&tail, 1);
         check(input.good() && tail == 0, "staged firmware tail is zero padded");
+    }
+    // The staged directories must be usable by the app uid: droidvmd may run as
+    // root, and a root-owned 0700 directory would lock the app out of them.
+    for (const auto& staged : {images->firmware, images->vars}) {
+        struct stat info{};
+        check(stat(std::filesystem::path(staged).parent_path().c_str(), &info) == 0 && S_ISDIR(info.st_mode),
+            "staged directory exists");
+        check(geteuid() != 0 || info.st_uid == getuid(), "staged directory is owned by the app uid");
     }
     // Feeding the staged sizes into qemu_command reaches the pflash pair, not -bios.
     {
@@ -2432,22 +2446,52 @@ void qemu_pflash_staging_contract() {
         patch.write("NVRAM", 5);
         patch.close();
         check(patch.good(), "simulate guest variable write");
-        auto again = vm::prepare_qemu_pflash(cache, id, firmware.string(), vars.string(), getuid(), error);
+        auto again = vm::prepare_qemu_pflash(cache, data, id, firmware.string(), vars.string(), getuid(), error);
         check(again && again->vars == images->vars && again->firmware == images->firmware, "second launch reuses the same staged paths");
         check(read_prefix(again->vars, 5) == "NVRAM", "guest variables survive a relaunch");
     }
     {
         const std::string updated(3 * 1024 * 1024, 'G');
         write(firmware, updated);
-        auto again = vm::prepare_qemu_pflash(cache, id, firmware.string(), vars.string(), getuid(), error);
+        auto again = vm::prepare_qemu_pflash(cache, data, id, firmware.string(), vars.string(), getuid(), error);
         check(again && read_prefix(again->firmware, 16) == std::string(16, 'G'), "changed firmware source refreshes the shared code copy");
         check(read_prefix(again->vars, 5) == "NVRAM", "refreshing the code copy leaves the vars copy alone");
     }
     // A different VM gets its own vars copy, not the first VM's variables.
+    const auto other_id = random_id(true);
+    std::string other_vars;
     {
-        const auto other = vm::prepare_qemu_pflash(cache, random_id(true), firmware.string(), vars.string(), getuid(), error);
+        const auto other = vm::prepare_qemu_pflash(cache, data, other_id, firmware.string(), vars.string(), getuid(), error);
         check(other && other->vars != images->vars, "each VM gets its own vars image");
         check(other && read_prefix(other->vars, 5) == std::string(5, 'V'), "a new VM's vars starts from the template");
+        if (other) other_vars = other->vars;
+    }
+    // A different firmware path gets its own staged copy instead of
+    // rebuilding the default one back and forth.
+    {
+        const auto firmware2 = directory / "custom-edk2.fd";
+        write(firmware2, firmware_bytes);
+        auto custom = vm::prepare_qemu_pflash(cache, data, id, firmware2.string(), vars.string(), getuid(), error);
+        check(custom && custom->firmware != images->firmware, "a custom firmware path gets its own staged copy");
+    }
+    // Switching boot.uefi.vars to another source must not keep writing guest
+    // NVRAM into the old source's copy.
+    {
+        const auto vars2 = directory / "other.vars.fd";
+        write(vars2, std::string(768 * 1024, 'W'));
+        auto switched = vm::prepare_qemu_pflash(cache, data, id, firmware.string(), vars2.string(), getuid(), error);
+        check(switched && switched->vars != images->vars, "a different vars source gets its own staged copy");
+        check(switched && read_prefix(switched->vars, 5) == std::string(5, 'W'), "the new vars copy is seeded from the new source");
+        auto back = vm::prepare_qemu_pflash(cache, data, id, firmware.string(), vars.string(), getuid(), error);
+        check(back && back->vars == images->vars, "switching back reuses the original source's vars copy");
+    }
+    // Deleting a VM removes its staged vars images and leaves other VMs alone.
+    {
+        vm::remove_qemu_pflash_vars(data, id);
+        check(read_size(images->vars) == -1, "deleting a VM removes its staged vars image");
+        check(!other_vars.empty() && read_size(other_vars) == vm::qemu_pflash_bank_size, "other VMs keep their vars images");
+        vm::remove_qemu_pflash_vars(data, other_id);
+        check(!other_vars.empty() && read_size(other_vars) == -1, "deleting the other VM removes its vars image too");
     }
     // Already 64 MiB images pass through untouched.
     {
@@ -2455,14 +2499,14 @@ void qemu_pflash_staging_contract() {
         const auto big_vars = directory / "big-vars.fd";
         std::ofstream(big_fw, std::ios::binary).seekp(vm::qemu_pflash_bank_size - 1).put('X');
         std::ofstream(big_vars, std::ios::binary).seekp(vm::qemu_pflash_bank_size - 1).put('Y');
-        auto same = vm::prepare_qemu_pflash(cache, id, big_fw.string(), big_vars.string(), getuid(), error);
+        auto same = vm::prepare_qemu_pflash(cache, data, id, big_fw.string(), big_vars.string(), getuid(), error);
         check(same && same->firmware == big_fw.string() && same->vars == big_vars.string(), "64 MiB images are used as they are");
     }
     // An image larger than a bank is refused, not silently truncated.
     {
         const auto huge = directory / "huge.fd";
         std::ofstream(huge, std::ios::binary).seekp(vm::qemu_pflash_bank_size + 4096 - 1).put('H');
-        auto refused = vm::prepare_qemu_pflash(cache, id, huge.string(), vars.string(), getuid(), error);
+        auto refused = vm::prepare_qemu_pflash(cache, data, id, huge.string(), vars.string(), getuid(), error);
         check(!refused && !error.empty(), "an image larger than one flash bank is refused");
     }
 }

@@ -1152,12 +1152,13 @@ bool VmRuntime::launch_qemu(const Json::Value& config, const BootPlan& plan, std
     // refuses a drive of any other size. The shipped edk2-qemu.fd (3 MiB) and
     // the vars template (768 KiB) are smaller than one bank, so without this
     // the launch falls back to -bios and silently drops the variable store.
-    // Pad sparse 64 MiB copies into the cache; the vars copy is per VM and
-    // kept, so the guest's UEFI variables survive restarts.
+    // Pad sparse 64 MiB copies: the firmware copy stays in the cache, the
+    // per-VM vars copy lives in persistent storage so guest UEFI variables
+    // survive cache eviction and restarts.
     BootPlan qemu_boot = plan;
     if (plan.uefi && plan.vars_enabled) {
         std::string error;
-        const auto images = prepare_qemu_pflash(context_.cache_dir, id_,
+        const auto images = prepare_qemu_pflash(context_.cache_dir, qemu_root, id_,
             plan.firmware.empty() ? default_firmware : plan.firmware,
             plan.vars.empty() ? default_vars : plan.vars, context_.owner, error);
         if (images) {

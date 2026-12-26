@@ -21,17 +21,27 @@ struct QemuPflashImages {
 };
 
 // Prepare the pflash images for a QEMU UEFI launch. `firmware` and `vars` are
-// the configured paths (or the shipped defaults).
+// the configured paths (or the shipped defaults); `cache_dir` and `data_dir`
+// are the daemon's cache and data roots.
 //
 // An image that is already exactly one bank is used as it is. A smaller image
-// is copied into a sparse 64 MiB file under `<cache_dir>/qemu-pflash/`, padded
-// with zeros (QEMU only reads the leading bytes; the rest is erased flash):
-//  - the firmware copy is shared and rebuilt whenever its source changes;
-//  - the vars copy is per VM and kept once created, so the guest's UEFI
-//    variables survive restarts.
+// is copied into a sparse 64 MiB file padded with zeros (QEMU only reads the
+// leading bytes; the rest is erased flash):
+//  - the firmware copy lives in <cache_dir>/qemu-pflash/ and is named after a
+//    digest of its source path, so different firmware images never share a
+//    file. The cache is volatile; the copy is rebuilt whenever its leading
+//    bytes no longer match the source;
+//  - the vars copy lives in <data_dir>/files/qemu-pflash/ (persistent app
+//    storage, next to vms.json), named by VM id and source digest. It is
+//    created from the vars template once and then kept, because the guest's
+//    UEFI variables are written into it and must survive cache eviction.
 //
 // Returns nullopt and sets `error` when an image is missing or larger than a
 // bank, or the copy cannot be written.
-std::optional<QemuPflashImages> prepare_qemu_pflash(const std::string& cache_dir, const std::string& vm_id,
-    const std::string& firmware, const std::string& vars, uid_t owner, std::string& error);
+std::optional<QemuPflashImages> prepare_qemu_pflash(const std::string& cache_dir, const std::string& data_dir,
+    const std::string& vm_id, const std::string& firmware, const std::string& vars, uid_t owner, std::string& error);
+
+// Delete the staged vars images of a VM that has been removed from the
+// inventory. Best effort: never throws, and leaves other VMs untouched.
+void remove_qemu_pflash_vars(const std::string& data_dir, const std::string& vm_id);
 }
