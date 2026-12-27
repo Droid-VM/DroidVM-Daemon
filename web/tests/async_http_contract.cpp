@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "web/async_http.h"
+#include "web/http_listener.h"
 #include <atomic>
 #include <deque>
 #include <future>
@@ -37,6 +37,13 @@ int main() {
             auto done = queue.drain();
             require(calls == 1 && done.size() == 1 && done[0].ticket() == ticket && done[0].response().status == 200);
             require(queue.drain().empty());
+        });
+        test("by default every connection of the listener may have a request open", [] {
+            Scheduler scheduler; AsyncHttp queue(scheduler.post(), response);
+            const auto connections = droidvm::web::HttpListenConfig{}.connections;
+            for (size_t id = 1; id <= connections; ++id) queue.submit(id, request());
+            for (size_t id = 1; id <= connections; ++id) scheduler.run();
+            require(queue.drain().size() == connections);
         });
         test("one active request per connection and drained responses retain quota until destroyed", [] {
             Scheduler scheduler; AsyncHttp queue(scheduler.post(), response, {1, 512, 4096});

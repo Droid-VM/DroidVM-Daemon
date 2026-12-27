@@ -6,9 +6,12 @@
 
 namespace droidvm::web {
 struct HttpQueueLimits {
-    size_t pending = 16;
+    // One request for each connection of HttpListenConfig. A browser opens six at once, and those of a
+    // page that is reloaded still run: fewer refused a second tab, or a quick reload, with 429.
+    size_t pending = 32;
     size_t response_bytes = 4u << 20;
-    size_t retained_bytes = 32u << 20;
+    // Reserved for the largest answers, of which hardly any comes near that size.
+    size_t retained_bytes = 144u << 20;
 };
 struct HttpTicket {
     uint64_t connection = 0, generation = 0;

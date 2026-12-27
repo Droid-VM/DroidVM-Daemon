@@ -108,7 +108,7 @@ HttpCompletion& HttpCompletion::operator=(HttpCompletion&& other) noexcept {
 AsyncHttp::AsyncHttp(Post post, Handle handle, HttpQueueLimits limits)
     : post_(std::move(post)), queue_(std::make_shared<http_detail::Queue>()) {
     if (!post_ || !handle || !limits.pending || limits.pending > 64 || limits.response_bytes < 512 ||
-        limits.response_bytes > (4u << 20) || limits.retained_bytes < limits.response_bytes || limits.retained_bytes > (64u << 20))
+        limits.response_bytes > (4u << 20) || limits.retained_bytes < limits.response_bytes || limits.retained_bytes > (256u << 20))
         throw std::invalid_argument("Invalid HTTP queue configuration");
     queue_->limits = limits;
     queue_->handle = std::move(handle);
