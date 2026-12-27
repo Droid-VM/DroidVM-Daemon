@@ -40,6 +40,9 @@ bool crosvm_disk_capabilities_supported(const std::string& executable, const std
 // a device sub-option (e.g. "magnetometer") as a whole word. The help text is
 // cached per executable path, size and mtime, so a prebuilt update is seen.
 // Only descriptions can be looked for: the synopsis of an option is not printed.
+// Why the phone's own firmware for protected VMs (pvmfw) turned the guest away, from the end of a
+// serial console. It then resets the VM, which looks like a guest that reboots.
+std::optional<std::string> pvmfw_refusal(std::string_view console);
 bool crosvm_run_option_supported(const std::string& executable, const std::string& library_dir,
                                  const std::string& option, const std::function<bool()>& cancelled);
 // How the help describes name= of --serial.

@@ -303,6 +303,18 @@ bool crosvm_disk_capabilities_supported(const std::string& executable, const std
     }
     return supported;
 }
+std::optional<std::string> pvmfw_refusal(std::string_view console) {
+    const auto began = console.rfind("pvmfw config version");
+    if (began == std::string_view::npos) return std::nullopt;
+    constexpr std::string_view mark = "[ERROR] Failed to ";
+    const auto at = console.rfind(mark);
+    if (at == std::string_view::npos || at < began) return std::nullopt;
+    const auto end = std::min(console.find_first_of("\r\n", at), console.size());
+    // A guest that ran has more to say than that.
+    if (console.find_first_not_of(" \r\n", end) != std::string_view::npos) return std::nullopt;
+    const auto from = at + std::string_view("[ERROR] ").size();
+    return std::string(console.substr(from, std::min<size_t>(end - from, 200)));
+}
 bool crosvm_run_option_supported(const std::string& executable, const std::string& library_dir,
                                  const std::string& option, const std::function<bool()>& cancelled) {
     struct stat info{};
@@ -884,6 +896,20 @@ void VmRuntime::run() {
             restart = true;
         }
     }
+    if (restart && code == crosvm_reset && !reboot_requested_) {
+        // It would turn the same guest away again and again.
+        for (const auto& [name, log] : logs_) {
+            if (name == "stdio" || !log) continue;
+            const auto why = pvmfw_refusal(log->contents());
+            if (!why) continue;
+            restart = false;
+            const auto text = "The phone's protected VM firmware (pvmfw) refused to start this VM: " + *why +
+                ". It only starts images that are signed for it; choose another protection mode.";
+            context_.warn("VM " + id_ + ": " + text);
+            if (auto* output = this->log("stdio")) output->append("error: " + text + "\n");
+            break;
+        }
+    }
     if (stopped_by_user_ && code != 0) exit_code_ = 0;
     cleanup_taps();
     cleanup_backend();
@@ -898,7 +924,11 @@ void VmRuntime::run() {
             std::this_thread::sleep_for(500ms);
             std::lock_guard relaunch(self->lock_);
             if (self->state() != State::rebooting) return;
-            if (!self->start_locked(true)) self->finish_stopped_locked(-1);
+            bool relaunched = false;
+            // Nobody above this thread catches anything.
+            try { relaunched = self->start_locked(true); }
+            catch (const std::exception& error) { self->context_.warn("VM did not come back after its reboot: " + std::string(error.what())); }
+            if (!relaunched) self->finish_stopped_locked(-1);
         }).detach();
         return;
     }
