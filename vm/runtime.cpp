@@ -1098,9 +1098,14 @@ bool VmRuntime::launch(const Json::Value& config, const BootPlan& plan, std::str
         host.crosvm_media_vidc = supported("vidc=");
         host.crosvm_media_camera = supported("camera_id");
         // The AAudio performance modes are parsed inside host_device; only the
-        // binary itself can say whether this crosvm knows them.
-        host.crosvm_sound_performance = crosvm_binary_mentions(data + "/usr/bin/crosvm", "power_saving") &&
-            crosvm_binary_mentions(data + "/usr/bin/crosvm", "low_latency");
+        // binary itself can say whether this crosvm knows them. On AArch64
+        // release builds LLVM lowers short string match arms ("power_saving",
+        // "low_latency") into immediate register comparisons, so probe the
+        // dynamic AAudio symbol added with performance= support first.
+        host.crosvm_sound_performance =
+            crosvm_binary_mentions(data + "/usr/bin/crosvm", "AAudioStreamBuilder_setPerformanceMode") ||
+            (crosvm_binary_mentions(data + "/usr/bin/crosvm", "power_saving") &&
+             crosvm_binary_mentions(data + "/usr/bin/crosvm", "low_latency"));
         // The image a UEFI boot runs, as the command line names it.
         if (plan.uefi) host.firmware_code_offset = firmware_code_offset(
             plan.firmware.empty() ? command::path_join(data, "/usr/share/droidvm/edk2-gunyah.fd") : plan.firmware);
