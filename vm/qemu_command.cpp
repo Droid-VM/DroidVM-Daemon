@@ -96,6 +96,9 @@ int64_t qemu_ports(const Json::Value& controller, const char* key) {
     return ports >= 1 ? std::min<int64_t>(ports, max_ports) : 1;
 }
 
+// The bus of the first xHCI controller, whose name a guest may have come to know.
+constexpr const char* first_usb_bus = "usb-bus";
+
 struct Builder {
     const Json::Value& item;
     const QemuRun& run;
@@ -121,6 +124,7 @@ struct Builder {
         if (run.disk_graph) args.insert(args.end(), run.disk_graph->argv.begin(), run.disk_graph->argv.end());
         int boot_index = 1, pmem = 0;
         bool scsi = false;
+        const auto* usb_controller = xhci_controller(item);
         const auto scsi_controller = [&] {
             if (scsi) return;
             add({"-device", std::string("virtio-scsi-pci,id=scsi0,") + pci});
@@ -133,7 +137,9 @@ struct Builder {
             const auto file_path = path;
             path = qemu_option_value(path);
             const bool readonly = boolean(*disk, "readonly", false);
-            const auto bus = java_enum(*disk, "bus", "VIRTIO", disk_buses);
+            auto bus = java_enum(*disk, "bus", "VIRTIO", disk_buses);
+            // The editor asks for a controller; a config from elsewhere may have none.
+            if (bus == "USB_CDROM" && !usb_controller) bus = "CDROM";
             std::optional<std::string> retained_node;
             if (run.disk_graph) {
                 if (bus == "PFLASH" || bus == "PMEM") {
@@ -154,6 +160,10 @@ struct Builder {
                 const auto id = "cd" + decimal(drives++);
                 if (!retained_node) add({"-drive", "file=" + path + ",if=none,id=" + id + ",media=cdrom,readonly=on"});
                 add({"-device", "scsi-cd,drive=" + retained_node.value_or(id) + ",bus=scsi0.0"});
+            } else if (bus == "USB_CDROM") {
+                const auto id = "cd" + decimal(drives++);
+                if (!retained_node) add({"-drive", "file=" + path + ",if=none,id=" + id + ",media=cdrom,readonly=on"});
+                add({"-device", "usb-storage,bus=" + std::string(first_usb_bus) + ".0,drive=" + retained_node.value_or(id) + ",removable=on"});
             } else if (bus == "SCSI") {
                 scsi_controller();
                 const auto id = "scsi" + decimal(drives++);
@@ -179,7 +189,9 @@ struct Builder {
     }
     void input() {
         if (!any_screen()) return;
-        add({"-device", std::string("virtio-multitouch-pci,") + pci, "-device", std::string("virtio-keyboard-pci,") + pci});
+        add({"-device", std::string("virtio-multitouch-pci,") + pci});
+        // The USB keyboard is there with any controller (usb()); usb_input makes it the only one.
+        if (!uses_usb_input(item)) add({"-device", std::string("virtio-keyboard-pci,") + pci});
         // VNC's pointer needs a tablet or a mouse; usb() adds one only to a USB controller.
         for (const auto* device : peripherals())
             if (java_enum(*device, "type", "VIRTIO_SOUND", peripheral_types) == "XHCI_USB") return;
@@ -189,7 +201,7 @@ struct Builder {
         size_t index = 0;
         for (const auto* controller : peripherals()) {
             if (java_enum(*controller, "type", "VIRTIO_SOUND", peripheral_types) != "XHCI_USB") continue;
-            const auto bus = index == 0 ? std::string("usb-bus") : "usb-" + string(*controller, "id", "");
+            const auto bus = index == 0 ? std::string(first_usb_bus) : "usb-" + string(*controller, "id", "");
             add({"-device", "qemu-xhci,id=" + bus + ",p2=" + decimal(qemu_ports(*controller, "usb2_ports")) +
                 ",p3=" + decimal(qemu_ports(*controller, "usb3_ports"))});
             if (index++ == 0 && any_screen()) add({"-device", "usb-tablet,bus=" + bus + ".0", "-device", "usb-kbd,bus=" + bus + ".0"});

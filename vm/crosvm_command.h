@@ -26,6 +26,7 @@
 //            "pflash_vars_size":n,"android_release":s,"strace_prebuilt_exists":b,
 //            "strace_in_path":s,"optimize_sdcard":b,"turnip_exists":b,
 //            "system_vulkan_hal":s,"viosnd_dump_exists":b,"crosvm_uvc_camera":b,
+//            "crosvm_usb_input":b,"crosvm_usb_cdrom":b,
 //            "crosvm_motion_magnetometer":b,"crosvm_virtio_mmio_snd":b,
 //            "crosvm_serial_name":b,"crosvm_input_vibrator":b,"crosvm_mbi_spis":b,
 //            "firmware_code_offset":n,"crosvm_sound_performance":b,
@@ -70,6 +71,10 @@ struct HostFacts {
     // The installed crosvm lists --uvc-camera in `run --help`. Builds without
     // it reject the whole command line, so camera rows are skipped instead.
     bool crosvm_uvc_camera = false;
+    // Likewise --usb-input (the VM's keyboard and mouse as one USB device) and
+    // --usb-cdrom (an optical drive on the xHCI controller).
+    bool crosvm_usb_input = false;
+    bool crosvm_usb_cdrom = false;
     // The installed crosvm's trackpad device takes contacts=N (a multi-finger
     // trackpad) and touch-size=BOOL. Without contacts the console's trackpad
     // mode has no device to drive, so none is emitted.

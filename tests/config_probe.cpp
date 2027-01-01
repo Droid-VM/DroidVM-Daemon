@@ -79,6 +79,8 @@ droidvm::vm::HostFacts crosvm_host(const Json::Value& value) {
     host.system_vulkan_hal = text(value, "system_vulkan_hal");
     set(value, "viosnd_dump_exists", host.viosnd_dump_exists);
     set(value, "crosvm_uvc_camera", host.crosvm_uvc_camera);
+    set(value, "crosvm_usb_input", host.crosvm_usb_input);
+    set(value, "crosvm_usb_cdrom", host.crosvm_usb_cdrom);
     if (value.isObject() && value["virtio_media_override"].isBool()) host.virtio_media_override = value["virtio_media_override"].asBool();
     if (value.isObject() && value["virtio_media_host_mb_override"].isIntegral()) host.virtio_media_host_mb_override = value["virtio_media_host_mb_override"].asInt64();
     return host;

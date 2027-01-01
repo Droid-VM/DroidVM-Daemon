@@ -573,10 +573,20 @@ struct Builder {
             if (path.empty()) continue;
             if (!run.preserve_disk_paths && !run.disk_fds) path = optimized_path(std::move(path), host);
             const bool readonly = boolean(*disk, "readonly", false);
-            const auto bus = java_enum(*disk, "bus", "VIRTIO", disk_buses);
+            auto bus = java_enum(*disk, "bus", "VIRTIO", disk_buses);
+            if (bus == "USB_CDROM") {
+                // The editor asks for a controller; a config from elsewhere may
+                // have none, and an older crosvm refuses the unknown flag.
+                const char* missing = !xhci_controller(item) ? "the VM has no xHCI controller"
+                    : !host.crosvm_usb_cdrom ? "this crosvm has no --usb-cdrom" : nullptr;
+                if (missing) {
+                    launch.warnings.push_back("USB CDROM " + path + " attached as a VirtIO one: " + missing);
+                    bus = "CDROM";
+                }
+            }
             if (bus == "PFLASH") continue; // Not implemented by the legacy crosvm backend either.
             std::string backing;
-            if (run.disk_backing_fds && bus != "PMEM") {
+            if (run.disk_backing_fds && bus != "PMEM" && bus != "USB_CDROM") {
                 const auto found = run.disk_backing_fds->find(path);
                 if (!run.disk_fds || found == run.disk_backing_fds->end() || found->second.size() > 10)
                     throw std::invalid_argument("Missing or excessive retained crosvm backing chain");
@@ -609,6 +619,12 @@ struct Builder {
                 append_disk_option(arg, keys, "ro=true");
                 append_disk_option(arg, keys, "type=cdrom");
                 append_disk_option(arg, keys, "lock=false");
+            } else if (bus == "USB_CDROM") {
+                // Read-only is what it is, not a key. However many there are,
+                // crosvm makes them the drives of one USB device, on one port.
+                args.push_back("--usb-cdrom");
+                args.push_back(arg + ",lock=false");
+                continue;
             } else if (bus == "VIRTIO") {
                 append_disk_option(arg, keys, "lock=false");
                 if (readonly) append_disk_option(arg, keys, "ro=true");
@@ -1327,10 +1343,15 @@ struct Builder {
         if (!boolean(item, "pmu", false)) args.push_back("--no-pmu");
         if (!boolean(item, "rng", false)) args.push_back("--no-rng");
         if (!boolean(item, "smt", false)) args.push_back("--no-smt");
-        bool xhci = false;
-        if (member(item, "peripherals").isArray())
-            for (const auto& peripheral : item["peripherals"]) xhci = xhci || java_enum(peripheral, "type", "VIRTIO_SOUND", peripheral_types) == "XHCI_USB";
-        if (!xhci && !uvc_camera() && !has_screen_rotation_peripheral()) args.push_back("--no-usb");
+        if (!xhci_controller(item) && !uvc_camera() && !has_screen_rotation_peripheral()) args.push_back("--no-usb");
+        // The keyboards and mice stay --input devices on this command line, fed
+        // through the same sockets; the switch makes crosvm mux them, and what
+        // its VNC servers inject, into one USB device instead of giving the
+        // guest a virtio device for each.
+        if (uses_usb_input(item)) {
+            if (host.crosvm_usb_input) args.push_back("--usb-input");
+            else launch.warnings.push_back("this crosvm has no --usb-input; the keyboard and mouse stay VirtIO devices");
+        }
         if (!boolean(item, "sandbox", false)) args.push_back("--disable-sandbox");
         if (boolean(item, "hugepages", true)) args.push_back("--hugepages");
         const auto& lend = member(item, "prepare_lend_mthp");

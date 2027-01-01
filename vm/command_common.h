@@ -22,7 +22,7 @@ inline const Names hypervisors{"AUTO", "SOFT", "KVM", "GUNYAH", "GENIEZONE"};
 inline const Names protections{"PROTECTED_NORMAL", "PROTECTED_PROTECTED", "PROTECTED_WITHOUT_FIRMWARE", "PSEUDO_UNPROTECTED"};
 inline const Names gpu_backends{"NONE", "GPU_2D", "GPU_GFXSTREAM", "GPU_VIRGLRENDERER"};
 inline const Names exporters{"NATIVE", "VNC", "KMS", "WEBRTC", "NONE"};
-inline const Names disk_buses{"VIRTIO", "SCSI", "PMEM", "PFLASH", "CDROM"};
+inline const Names disk_buses{"VIRTIO", "SCSI", "PMEM", "PFLASH", "CDROM", "USB_CDROM"};
 inline const Names dir_caches{"NEVER", "AUTO", "ALWAYS"};
 // PeripheralType; an unknown name reads as VIRTIO_SOUND, so every type the app
 // writes must be listed here (and in store/vm_config.cpp, usb/service.cpp).
@@ -32,6 +32,20 @@ inline constexpr const char* simplefb = "simplefb";
 
 inline bool present(const Json::Value& object, const char* key) { return object.isObject() && object.isMember(key); }
 inline std::string decimal(int64_t value) { return std::to_string(value); }
+// VMXhciConfig: the VM's first xHCI controller, the one that carries the
+// emulated USB devices (keyboard and mouse, optical drives); null without one.
+inline const Json::Value* xhci_controller(const Json::Value& item) {
+    const auto& rows = member(item, "peripherals");
+    if (!rows.isArray()) return nullptr;
+    for (const auto& row : rows) if (java_enum(row, "type", "VIRTIO_SOUND", peripheral_types) == "XHCI_USB") return &row;
+    return nullptr;
+}
+// VMXhciConfig.usesUsbInput: the VM's keyboard and mouse are one USB device,
+// for a guest without virtio-input drivers (Windows and its installer).
+inline bool uses_usb_input(const Json::Value& item) {
+    const auto* controller = xhci_controller(item);
+    return controller && boolean(*controller, "usb_input", false);
+}
 inline std::string java_bool(bool value) { return value ? "true" : "false"; }
 inline std::string lower(std::string text) {
     for (auto& c : text) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');

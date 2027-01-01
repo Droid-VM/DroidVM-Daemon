@@ -25,7 +25,7 @@ inline constexpr int64_t min_volume_size = 16ll * 1024 * 1024;
 inline constexpr const char* volume_magic = "VMPV";
 inline constexpr int volume_version = 1;
 inline constexpr int volume_max_count = 999;
-inline const std::vector<const char*> disk_buses{"VIRTIO", "SCSI", "PMEM", "PFLASH", "CDROM"};
+inline const std::vector<const char*> disk_buses{"VIRTIO", "SCSI", "PMEM", "PFLASH", "CDROM", "USB_CDROM"};
 inline const std::vector<const char*> disk_formats{"QCOW2", "RAW", "VHDX", "VDI", "VMDK", "ISO"};
 std::string disk_format_of(const std::string& filename); // DiskFormat.fromFilename
 
